@@ -95,32 +95,68 @@ function extractTextLayersFromJson(root) {
   return layers;
 }
 
-function findPresetEntryName(files) {
-  const names = Object.keys(files);
-  const exact = names.find((n) => /(^|\/)preset\.plp$/i.test(n));
-  if (exact) return exact;
-  const anyPlp = names.find((n) => /\.plp$/i.test(n));
-  if (anyPlp) return anyPlp;
-  const anyJson = names.find((n) => /\.json$/i.test(n));
-  if (anyJson) return anyJson;
+function tryParseJsonBytes(bytes) {
+  if (!bytes || bytes.length === 0) return null;
+  // Skip obvious binary files (PNG, JPEG, TTF, OTF, etc.)
+  if (bytes[0] === 0x89 || bytes[0] === 0xff || bytes[0] === 0x00) return null;
+  try {
+    const text = strFromU8(bytes).trim();
+    if (!text.startsWith('{') && !text.startsWith('[')) return null;
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+function findPresetEntry(files) {
+  const names = Object.keys(files).filter((n) => !n.endsWith('/'));
+
+  // 1. Priority match by common PixelLab filenames
+  const priorityMatchers = [
+    (n) => /(^|\/)preset\.plp$/i.test(n),
+    (n) => /(^|\/)(preset|project|data|text)(\.json|\.txt|\.plp)?$/i.test(n),
+    (n) => /\.(plp|json)$/i.test(n)
+  ];
+
+  for (const matchFn of priorityMatchers) {
+    for (const name of names) {
+      if (!matchFn(name)) continue;
+      const parsed = tryParseJsonBytes(files[name]);
+      if (parsed) return { entryName: name, json: parsed };
+    }
+  }
+
+  // 2. Content-based fallback: scan every non-image/non-font file for valid JSON
+  for (const name of names) {
+    if (/\.(png|jpe?g|webp|ttf|otf|woff2?)$/i.test(name)) continue;
+    if (detectImageMime(files[name], name)) continue;
+    const parsed = tryParseJsonBytes(files[name]);
+    if (parsed) return { entryName: name, json: parsed };
+  }
+
   return null;
 }
 
 export function parsePlpArchive(plpBytes) {
   const files = unzipSync(plpBytes);
-  const presetEntryName = findPresetEntryName(files);
-  if (!presetEntryName) {
-    throw new Error('preset.plp file not found inside the .plp archive.');
+  const found = findPresetEntry(files);
+
+  if (!found) {
+    const summary = Object.entries(files)
+      .filter(([name]) => !name.endsWith('/'))
+      .slice(0, 15)
+      .map(([name, bytes]) => {
+        const kb = (bytes.length / 1024).toFixed(1);
+        const head = Array.from(bytes.slice(0, 4))
+          .map((b) => b.toString(16).padStart(2, '0'))
+          .join(' ');
+        return `${name} (${kb}KB, hex:${head})`;
+      })
+      .join('\n');
+    throw new Error(`No JSON preset found.\nArchive entries:\n${summary}`);
   }
 
-  const presetText = strFromU8(files[presetEntryName]);
-  let presetJson;
-  try {
-    presetJson = JSON.parse(presetText);
-  } catch (err) {
-    throw new Error(`Could not parse ${presetEntryName} as JSON: ${err.message}`);
-  }
-
+  const { entryName: presetEntryName, json: presetJson } = found;
   const layers = extractTextLayersFromJson(presetJson);
 
   const photos = [];
@@ -153,7 +189,7 @@ export function parsePlpArchive(plpBytes) {
 // Helper: find nearest adjacent text layer on approximately the same horizontal row
 function findAdjacentLayer(labelLayer, layers, direction, filterFn = null) {
   if (labelLayer.x === null || labelLayer.y === null) return null;
-  const ROW_TOLERANCE = 60; // PixelLab canvas units
+  const ROW_TOLERANCE = 60;
 
   const candidates = layers.filter((other) => {
     if (other.id === labelLayer.id) return false;
@@ -180,9 +216,9 @@ function findAdjacentLayer(labelLayer, layers, direction, filterFn = null) {
 // Supports BOTH single-layer ("Name: Musa Talukder") and split adjacent layers ("Name:" + "Musa Talukder")
 export function detectCoreFields(layers) {
   const result = {
-    name_en: null, // { layerId, prefix, currentValue }
-    dob: null,     // { layerId, prefix, currentValue }
-    name_ar: null  // { layerId, prefix, currentValue }
+    name_en: null,
+    dob: null,
+    name_ar: null
   };
 
   // 1. Detect English Name
@@ -240,7 +276,6 @@ export function detectCoreFields(layers) {
     }
   }
 
-  // Fallback for standalone date layer without label
   if (!result.dob) {
     for (const layer of layers) {
       if (datePatternRe.test(layer.text)) {
@@ -271,7 +306,6 @@ export function detectCoreFields(layers) {
       break;
     }
     if (arLabelOnlyRe.test(t)) {
-      // RTL: value is usually to the left of the label; fall back to any side on same row
       const adj =
         findAdjacentLayer(layer, layers, 'left', hasArabic) ||
         findAdjacentLayer(layer, layers, 'any', hasArabic);
@@ -312,9 +346,9 @@ function getByPath(root, path) {
 // One-pass export: applies all text, photo, and font edits and re-packs at level 0 (Store mode)
 export function applyEditsAndRepack(plpBytes, session, photoBytesMap, fontBytesMap) {
   const files = unzipSync(plpBytes);
-  const presetName = session.presetEntryName || findPresetEntryName(files);
+  const presetName = session.presetEntryName;
   if (!presetName || !files[presetName]) {
-    throw new Error('Original preset.plp missing during export.');
+    throw new Error('Original preset file missing during export.');
   }
 
   const presetJson = JSON.parse(strFromU8(files[presetName]));
@@ -350,7 +384,7 @@ export function applyEditsAndRepack(plpBytes, session, photoBytesMap, fontBytesM
     }
   }
 
-  // 4. Write updated preset.plp back into archive
+  // 4. Write updated preset back into archive
   files[presetName] = strToU8(JSON.stringify(presetJson));
 
   // 5. Re-pack using level: 0 (Store mode) to stay well within Cloudflare Workers 10ms CPU limit
