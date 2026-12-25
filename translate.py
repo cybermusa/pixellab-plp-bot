@@ -1,4 +1,4 @@
-"""Free, non-AI English-to-Arabic transliteration/translation helper."""
+"""Free, non-AI translation and transliteration helper."""
 
 import requests
 
@@ -8,7 +8,6 @@ def translate_text(text: str, source_lang: str = "en", target_lang: str = "ar") 
     if not cleaned:
         return ""
 
-    # 1. Primary: Google Translate public gtx endpoint (no API key, no AI)
     try:
         resp = requests.get(
             "https://translate.googleapis.com/translate_a/single",
@@ -33,7 +32,6 @@ def translate_text(text: str, source_lang: str = "en", target_lang: str = "ar") 
     except Exception:
         pass
 
-    # 2. Fallback: MyMemory free endpoint
     try:
         resp = requests.get(
             "https://api.mymemory.translated.net/get",

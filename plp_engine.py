@@ -1,0 +1,430 @@
+"""Full PixelLab (.plp) parser, Smart Auto-Detector, Lossless Re-packer, and Direct PNG Renderer."""
+
+import io
+import json
+import os
+import re
+import zipfile
+
+import arabic_reshaper
+from bidi.algorithm import get_display
+from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+from fonts import fetch_font_bytes, get_font_by_id
+
+FONT_KEYS = ("font", "fontPath", "fontName", "typeface", "customFont")
+X_KEYS = ("x", "posX", "tx", "left", "translateX")
+Y_KEYS = ("y", "posY", "ty", "top", "translateY")
+SIZE_KEYS = ("size", "textSize", "fontSize")
+COLOR_KEYS = ("color", "textColor", "fillColor")
+
+
+def detect_image_mime(data: bytes, entry_name: str = "") -> tuple[str, str] | None:
+    if len(data) >= 12:
+        if data[:4] == b"\x89PNG":
+            return ("png", "image/png")
+        if data[:3] == b"\xff\xd8\xff":
+            return ("jpg", "image/jpeg")
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return ("webp", "image/webp")
+    m = re.search(r"\.(png|jpe?g|webp)$", entry_name, re.I)
+    if m:
+        ext = "jpg" if m.group(1).lower() == "jpeg" else m.group(1).lower()
+        return (ext, "image/jpeg" if ext == "jpg" else f"image/{ext}")
+    return None
+
+
+def _read_num(obj: dict, keys: tuple[str, ...]) -> float | None:
+    for k in keys:
+        v = obj.get(k)
+        if isinstance(v, (int, float)):
+            return float(v)
+    pos = obj.get("position")
+    if isinstance(pos, dict):
+        for k in keys:
+            v = pos.get(k)
+            if isinstance(v, (int, float)):
+                return float(v)
+    return None
+
+
+def _find_font_field(obj: dict) -> tuple[str | None, str | None]:
+    for k in FONT_KEYS:
+        if isinstance(obj.get(k), str):
+            return (k, obj[k])
+    return (None, None)
+
+
+def _android_int_to_rgba(val) -> tuple[int, int, int, int]:
+    if isinstance(val, str):
+        s = val.strip().lstrip("#")
+        if len(s) == 6:
+            return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16), 255)
+        if len(s) == 8:
+            return (int(s[2:4], 16), int(s[4:6], 16), int(s[6:8], 16), int(s[0:2], 16))
+    if isinstance(val, int):
+        u = val & 0xFFFFFFFF
+        a = (u >> 24) & 0xFF
+        r = (u >> 16) & 0xFF
+        g = (u >> 8) & 0xFF
+        b = u & 0xFF
+        return (r, g, b, a if a > 0 else 255)
+    return (20, 20, 20, 255)
+
+
+def _extract_text_layers(root) -> list[dict]:
+    layers = []
+
+    def walk(node, path):
+        if isinstance(node, list):
+            for idx, item in enumerate(node):
+                walk(item, path + [idx])
+            return
+        if not isinstance(node, dict):
+            return
+
+        txt = node.get("text")
+        if isinstance(txt, str) and txt.strip():
+            font_key, font_val = _find_font_field(node)
+            color_raw = None
+            for ck in COLOR_KEYS:
+                if ck in node:
+                    color_raw = node[ck]
+                    break
+            layers.append({
+                "id": len(layers),
+                "path": path + ["text"],
+                "parent_path": list(path),
+                "text": txt,
+                "x": _read_num(node, X_KEYS),
+                "y": _read_num(node, Y_KEYS),
+                "size": _read_num(node, SIZE_KEYS),
+                "color": color_raw,
+                "font_key": font_key,
+                "font_val": font_val,
+            })
+
+        for k, v in node.items():
+            if k == "text":
+                continue
+            if isinstance(v, (dict, list)):
+                walk(v, path + [k])
+
+    walk(root, [])
+    return layers
+
+
+def _try_parse_json(data: bytes):
+    if not data or data[0] in (0x89, 0xFF, 0x00):
+        return None
+    try:
+        text = data.decode("utf-8").strip()
+        if not (text.startswith("{") or text.startswith("[")):
+            return None
+        return json.loads(text)
+    except Exception:
+        return None
+
+
+def _find_preset_entry(files: dict[str, bytes]) -> tuple[str, object] | None:
+    names = [n for n in files.keys() if not n.endswith("/")]
+
+    patterns = [
+        r"(^|/)preset\.plp$",
+        r"(^|/)(preset|project|data|text)(\.json|\.txt|\.plp)?$",
+        r"\.(plp|json)$",
+    ]
+    for pat in patterns:
+        for n in names:
+            if re.search(pat, n, re.I):
+                parsed = _try_parse_json(files[n])
+                if parsed is not None:
+                    return (n, parsed)
+
+    # Content-based fallback
+    for n in names:
+        if re.search(r"\.(png|jpe?g|webp|ttf|otf|woff2?)$", n, re.I):
+            continue
+        if detect_image_mime(files[n], n):
+            continue
+        parsed = _try_parse_json(files[n])
+        if parsed is not None:
+            return (n, parsed)
+
+    return None
+
+
+def _find_adjacent_layer(label: dict, layers: list[dict], direction: str, filter_fn=None):
+    if label["x"] is None or label["y"] is None:
+        return None
+    row_tol = 60.0
+    cands = []
+    for other in layers:
+        if other["id"] == label["id"]:
+            continue
+        if other["x"] is None or other["y"] is None:
+            continue
+        if abs(other["y"] - label["y"]) > row_tol:
+            continue
+        if filter_fn and not filter_fn(other["text"]):
+            continue
+        if direction == "right" and other["x"] <= label["x"]:
+            continue
+        if direction == "left" and other["x"] >= label["x"]:
+            continue
+        cands.append(other)
+
+    if not cands:
+        return None
+    cands.sort(key=lambda o: abs(o["x"] - label["x"]) + abs(o["y"] - label["y"]) * 2)
+    return cands[0]
+
+
+def detect_core_fields(layers: list[dict]) -> dict:
+    result = {"name_en": None, "dob": None, "name_ar": None}
+
+    # 1. English Name
+    for layer in layers:
+        t = layer["text"]
+        m = re.match(r"^(\s*(?:full\s*)?name\s*[:\-]\s*)(.+)$", t, re.I)
+        if m:
+            result["name_en"] = {"layer_id": layer["id"], "prefix": m.group(1), "current": m.group(2).strip()}
+            break
+        if re.match(r"^\s*(?:full\s*)?name\s*[:\-]?\s*$", t, re.I):
+            adj = _find_adjacent_layer(layer, layers, "right", lambda s: bool(re.search(r"[A-Za-z]", s)))
+            if adj:
+                result["name_en"] = {"layer_id": adj["id"], "prefix": "", "current": adj["text"].strip()}
+                break
+
+    # 2. Date of Birth (supports typos like "Date f Birth :")
+    dob_inline = re.compile(r"^(\s*(?:date\s*(?:of|f)?\s*birth|d\.?\s*o\.?\s*b\.?|birth\s*date)\s*[:\-]\s*)(.+)$", re.I)
+    dob_label = re.compile(r"^\s*(?:date\s*(?:of|f)?\s*birth|d\.?\s*o\.?\s*b\.?|birth\s*date)\s*[:\-]?\s*$", re.I)
+    date_re = re.compile(r"\b(?:\d{1,2}[\/\-.]\d{1,2}[\/\-.]\d{2,4}|\d{4}[\/\-.]\d{1,2}[\/\-.]\d{1,2})\b")
+
+    for layer in layers:
+        t = layer["text"]
+        m = dob_inline.match(t)
+        if m:
+            result["dob"] = {"layer_id": layer["id"], "prefix": m.group(1), "current": m.group(2).strip()}
+            break
+        if dob_label.match(t):
+            adj = _find_adjacent_layer(layer, layers, "right", lambda s: bool(re.search(r"\d", s)))
+            if adj:
+                result["dob"] = {"layer_id": adj["id"], "prefix": "", "current": adj["text"].strip()}
+                break
+
+    if not result["dob"]:
+        for layer in layers:
+            if date_re.search(layer["text"]):
+                result["dob"] = {"layer_id": layer["id"], "prefix": "", "current": layer["text"].strip()}
+                break
+
+    # 3. Arabic Name
+    ar_inline = re.compile(r"^(\s*(?:الاسم|الإسم|اسم|الاسم\s*الكامل|الإسم\s*الكامل)\s*[:\-]\s*)(.+)$")
+    ar_label = re.compile(r"^\s*(?:الاسم|الإسم|اسم|الاسم\s*الكامل|الإسم\s*الكامل)\s*[:\-]?\s*$")
+    has_ar = lambda s: bool(re.search(r"[\u0600-\u06FF]", s))
+
+    for layer in layers:
+        t = layer["text"]
+        m = ar_inline.match(t)
+        if m:
+            result["name_ar"] = {"layer_id": layer["id"], "prefix": m.group(1), "current": m.group(2).strip()}
+            break
+        if ar_label.match(t):
+            adj = (
+                _find_adjacent_layer(layer, layers, "left", has_ar)
+                or _find_adjacent_layer(layer, layers, "any", has_ar)
+            )
+            if adj:
+                result["name_ar"] = {"layer_id": adj["id"], "prefix": "", "current": adj["text"].strip()}
+                break
+
+    # Fallback: if no Arabic label found, pick the first standalone Arabic-script text layer
+    if not result["name_ar"]:
+        for layer in layers:
+            if has_ar(layer["text"]) and not ar_label.match(layer["text"]):
+                result["name_ar"] = {"layer_id": layer["id"], "prefix": "", "current": layer["text"].strip()}
+                break
+
+    return result
+
+
+def parse_plp_bytes(plp_bytes: bytes) -> dict:
+    with zipfile.ZipFile(io.BytesIO(plp_bytes), "r") as zf:
+        files = {name: zf.read(name) for name in zf.namelist() if not name.endswith("/")}
+
+    found = _find_preset_entry(files)
+    if not found:
+        entries = ", ".join(list(files.keys())[:10])
+        raise ValueError(f"No JSON preset found inside .plp archive. Entries: {entries}")
+
+    preset_name, preset_json = found
+    layers = _extract_text_layers(preset_json)
+
+    photos = []
+    for entry_name, data in files.items():
+        if entry_name == preset_name:
+            continue
+        if re.search(r"\.(ttf|otf|plp|json|txt)$", entry_name, re.I):
+            continue
+        info = detect_image_mime(data, entry_name)
+        if info:
+            ext, mime = info
+            photos.append({
+                "index": len(photos) + 1,
+                "entry_name": entry_name,
+                "ext": ext,
+                "mime": mime,
+                "size": len(data),
+            })
+
+    return {
+        "preset_name": preset_name,
+        "layers": layers,
+        "photos": photos,
+        "auto_detected": detect_core_fields(layers),
+        "files": files,
+    }
+
+
+def _set_by_path(root, path: list, value):
+    curr = root
+    for key in path[:-1]:
+        curr = curr[key]
+    curr[path[-1]] = value
+
+
+def _get_by_path(root, path: list):
+    curr = root
+    for key in path:
+        curr = curr[key]
+    return curr
+
+
+def repack_plp(
+    original_plp_bytes: bytes,
+    session: dict,
+    photo_replacements: dict[str, bytes],
+    font_replacements: dict[int, tuple[str, bytes]],
+) -> bytes:
+    with zipfile.ZipFile(io.BytesIO(original_plp_bytes), "r") as zf:
+        files = {name: zf.read(name) for name in zf.namelist() if not name.endswith("/")}
+
+    preset_name = session["preset_name"]
+    preset_json = json.loads(files[preset_name].decode("utf-8"))
+
+    # 1. Text edits
+    for layer_id_str, new_text in session.get("pending_text", {}).items():
+        layer = session["layers"][int(layer_id_str)]
+        _set_by_path(preset_json, layer["path"], new_text)
+
+    # 2. Font edits
+    has_fonts_dir = any(k.startswith("fonts/") for k in files.keys())
+    for layer_id, (file_name, font_bytes) in font_replacements.items():
+        layer = session["layers"][int(layer_id)]
+        arc_path = f"fonts/{file_name}" if has_fonts_dir else file_name
+        files[arc_path] = font_bytes
+        parent = _get_by_path(preset_json, layer["parent_path"])
+        if isinstance(parent, dict):
+            parent[layer["font_key"] or "font"] = arc_path
+
+    # 3. Photo edits
+    for entry_name, img_bytes in photo_replacements.items():
+        if entry_name in files:
+            files[entry_name] = img_bytes
+
+    files[preset_name] = json.dumps(preset_json, ensure_ascii=False).encode("utf-8")
+
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_STORED) as zf:
+        for name, data in files.items():
+            zf.writestr(name, data)
+    return out.getvalue()
+
+
+def _load_pil_font(is_arabic: bool, size: int, custom_bytes: bytes | None = None):
+    size = max(12, int(size or 36))
+    if custom_bytes:
+        try:
+            return ImageFont.truetype(io.BytesIO(custom_bytes), size=size)
+        except Exception:
+            pass
+
+    font_id = "cairo_bold" if is_arabic else "roboto_bold"
+    fmeta = get_font_by_id(font_id)
+    if fmeta:
+        try:
+            return ImageFont.truetype(io.BytesIO(fetch_font_bytes(fmeta)), size=size)
+        except Exception:
+            pass
+
+    for fallback in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    ):
+        if os.path.exists(fallback):
+            return ImageFont.truetype(fallback, size=size)
+    return ImageFont.load_default()
+
+
+def render_plp_to_png(
+    edited_plp_bytes: bytes,
+    session: dict,
+    font_replacements: dict[int, tuple[str, bytes]],
+) -> bytes:
+    """Best-effort 2D PNG renderer directly from the edited .plp archive."""
+    parsed = parse_plp_bytes(edited_plp_bytes)
+    files = parsed["files"]
+    photos = parsed["photos"]
+
+    # Pick the largest embedded image as base canvas (background)
+    canvas = None
+    bg_entry = None
+    best_area = 0
+    for p in photos:
+        try:
+            im = Image.open(io.BytesIO(files[p["entry_name"]])).convert("RGBA")
+            area = im.width * im.height
+            if area > best_area:
+                best_area = area
+                canvas = im
+                bg_entry = p["entry_name"]
+        except Exception:
+            continue
+
+    if canvas is None:
+        canvas = Image.new("RGBA", (1280, 720), (255, 255, 255, 255))
+
+    draw = ImageDraw.Draw(canvas)
+
+    # Draw every text layer at its recorded (x, y) coordinate
+    for layer in parsed["layers"]:
+        txt = layer["text"]
+        if not txt.strip():
+            continue
+
+        is_ar = bool(re.search(r"[\u0600-\u06FF]", txt))
+        render_txt = get_display(arabic_reshaper.reshape(txt)) if is_ar else txt
+
+        custom_font_bytes = None
+        if layer["id"] in font_replacements:
+            custom_font_bytes = font_replacements[layer["id"]][1]
+        elif layer["font_val"] and layer["font_val"] in files:
+            custom_font_bytes = files[layer["font_val"]]
+
+        font = _load_pil_font(is_ar, int(layer["size"] or 36), custom_font_bytes)
+        color = _android_int_to_rgba(layer["color"])
+
+        x = layer["x"] if layer["x"] is not None else 40
+        y = layer["y"] if layer["y"] is not None else 40 + layer["id"] * 50
+
+        # Scale normalized 0..1 coordinates if PixelLab stored relative positions
+        if 0 <= x <= 1.0 and 0 <= y <= 1.0:
+            x = x * canvas.width
+            y = y * canvas.height
+
+        draw.text((x, y), render_txt, font=font, fill=color)
+
+    out = io.BytesIO()
+    canvas.save(out, format="PNG", optimize=True)
+    return out.getvalue()
