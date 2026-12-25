@@ -1,9 +1,11 @@
 """Professional PixelLab (.plp) Editor Telegram Bot for Render.com (Zero-AI, 100% Free).
 
-Fixed:
-- Removed auto-open bottom ReplyKeyboard (uses clean Telegram Menu button + Inline Buttons only)
-- Added 120s read/write timeouts + local /tmp cache so large 5-15 MB PLP/PNG exports never time out
-- Full universal text layer detection + photo replacement + font embedding + ON/OFF & 10-min Auto-Sleep
+Upgraded:
+- Smart multi-direction auto-detection for English Name, Date of Birth (all formats), and Arabic Name
+- Manual layer mapping (Set Name / DOB / Arabic layers) so wrong layers are never overwritten
+- Exact Before -> After preview before applying changes
+- High-Resolution PNG renderer (HD 2400px+ / Ultra HD 3600px+ / Original) with 300 DPI lossless export
+- Lossless .plp repacker preserving ZIP structure, embedded fonts, and full-res replaced photos
 """
 
 import asyncio
@@ -33,7 +35,7 @@ from telegram.ext import (
 
 from bijoy import unicode_to_bijoy
 from fonts import FONT_CATALOG, fetch_font_bytes, get_font_by_id
-from plp_engine import parse_plp_bytes, render_plp_to_png, repack_plp
+from plp_engine import parse_plp_bytes, render_plp_to_png_info, repack_plp
 from translate import english_name_to_arabic, translate_text
 
 logging.basicConfig(
@@ -45,6 +47,19 @@ logger = logging.getLogger(__name__)
 IDLE_TIMEOUT_SECONDS = 600  # 10 minutes auto-sleep
 CACHE_DIR = "/tmp/plp_cache"
 SESSIONS: dict[int, dict] = {}
+
+RES_ORDER = ("hd", "uhd", "original")
+RES_LABELS = {
+    "hd": "HD (2400px+)",
+    "uhd": "Ultra HD (3600px+)",
+    "original": "Original",
+}
+
+FIELD_TITLES = {
+    "name_en": "English Name",
+    "dob": "Date of Birth",
+    "name_ar": "Arabic Name",
+}
 
 
 def new_session() -> dict:
@@ -62,6 +77,7 @@ def new_session() -> dict:
         "pending_photo": {},
         "pending_font": {},
         "bijoy_mode": False,
+        "resolution_mode": "hd",
         "awaiting": None,
         "draft_bulk": None,
     }
@@ -106,23 +122,28 @@ def main_dashboard_keyboard(session: dict) -> InlineKeyboardMarkup:
     )
     ad = session.get("auto_detected") or {}
     has_auto = bool(ad.get("name_en") or ad.get("dob") or ad.get("name_ar"))
+    res_mode = session.get("resolution_mode", "hd")
 
     rows = []
     if has_auto:
         rows.append([
-            InlineKeyboardButton("Quick Edit (Name + DOB + Auto Arabic)", callback_data="menu:quick")
+            InlineKeyboardButton("Quick Edit (Name + DOB + Arabic)", callback_data="menu:quick")
         ])
     rows.append([
         InlineKeyboardButton(f"Edit All Texts ({len(session['layers'])})", callback_data="menu:text:0"),
         InlineKeyboardButton(f"Replace Photos ({len(session['photos'])})", callback_data="menu:photo"),
     ])
     rows.append([
+        InlineKeyboardButton("Map Name/DOB Layers", callback_data="menu:map"),
         InlineKeyboardButton("Change Font", callback_data="menu:font:0"),
+    ])
+    rows.append([
         InlineKeyboardButton("Bulk / Placeholder", callback_data="menu:bulk"),
+        InlineKeyboardButton(f"Quality: {RES_LABELS.get(res_mode, 'HD')}", callback_data="toggle:res"),
     ])
     rows.append([
         InlineKeyboardButton(f"Export PLP ({edits})", callback_data="export:plp"),
-        InlineKeyboardButton(f"Export PNG ({edits})", callback_data="export:png"),
+        InlineKeyboardButton(f"Export HD PNG ({edits})", callback_data="export:png"),
     ])
     rows.append([
         InlineKeyboardButton(f"Bijoy Mode: {'ON' if session['bijoy_mode'] else 'OFF'}", callback_data="toggle:bijoy"),
@@ -139,27 +160,27 @@ def dashboard_summary_html(session: dict) -> str:
     pending_t = len(session["pending_text"])
     pending_p = len(session["pending_photo"])
     pending_f = len(session["pending_font"])
+    res_label = RES_LABELS.get(session.get("resolution_mode", "hd"), "HD (2400px+)")
 
     lines = [
         "<b>PixelLab Studio Control Panel</b>",
         f"Project File: <code>{esc(session['plp_file_name'])}</code>",
-        f"Layers Detected: <b>{len(session['layers'])}</b> Text | <b>{len(session['photos'])}</b> Image",
+        f"Layers: <b>{len(session['layers'])}</b> Text | <b>{len(session['photos'])}</b> Image",
         f"Queued Changes: <b>{pending_t}</b> Text | <b>{pending_p}</b> Photo | <b>{pending_f}</b> Font",
+        f"PNG Output Quality: <b>{esc(res_label)}</b> (300 DPI Lossless)",
     ]
 
     ad = session.get("auto_detected") or {}
-    if ad.get("name_en") or ad.get("dob") or ad.get("name_ar"):
-        lines.append("")
-        lines.append("<b>Auto-Detected Key Fields:</b>")
-        if ad.get("name_en"):
-            lid = ad["name_en"]["layer_id"]
-            lines.append(f"- English Name: <code>{esc(current_layer_text(session, lid))}</code>")
-        if ad.get("dob"):
-            lid = ad["dob"]["layer_id"]
-            lines.append(f"- Date of Birth: <code>{esc(current_layer_text(session, lid))}</code>")
-        if ad.get("name_ar"):
-            lid = ad["name_ar"]["layer_id"]
-            lines.append(f"- Arabic Name: <code>{esc(current_layer_text(session, lid))}</code>")
+    lines.append("")
+    lines.append("<b>Mapped Key Fields:</b>")
+    for fk in ("name_en", "dob", "name_ar"):
+        info = ad.get(fk)
+        title = FIELD_TITLES[fk]
+        if info and 0 <= info["layer_id"] < len(session["layers"]):
+            lid = info["layer_id"]
+            lines.append(f"- {title} (Layer #{lid + 1}): <code>{esc(current_layer_text(session, lid))}</code>")
+        else:
+            lines.append(f"- {title}: <i>Not mapped (tap Map Name/DOB Layers)</i>")
 
     lines.append("")
     lines.append("Select an action below:")
@@ -236,17 +257,17 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     session["active"] = True
     touch(session)
 
-    # First remove any old persistent bottom keyboard cleanly
     await update.effective_message.reply_html(
         "<b>PixelLab (.plp) Professional Editor Bot</b>\n"
         "Status: <b>ONLINE</b> (Auto-Sleep: 10 min)\n\n"
         "<b>How to Use:</b>\n"
         "1. Upload any <code>.plp</code> project file directly to this chat.\n"
-        "2. Use the Control Panel buttons to edit <b>all text layers</b>, replace <b>any image</b>, or change <b>fonts</b>.\n"
-        "3. Export as a lossless <b>.plp</b> file or a direct <b>.png</b> image.\n\n"
-        "<b>Quick Edit Format (Auto Arabic Included):</b>\n"
+        "2. Verify the auto-detected Name & DOB layers (or adjust via <b>Map Name/DOB Layers</b>).\n"
+        "3. Edit texts, replace photos (send as File for full HD), or change fonts.\n"
+        "4. Export as lossless <b>.plp</b> or full-resolution <b>HD/Ultra-HD .png</b> (300 DPI).\n\n"
+        "<b>Quick Edit Format:</b>\n"
         "<pre>Name: Rahim Ahmed\nDOB: 15/08/2003</pre>\n"
-        "Optional 3rd line to set Arabic manually:\n"
+        "Optional 3rd line for custom Arabic:\n"
         "<pre>Arabic: رحيم أحمد</pre>\n\n"
         "Tap the blue <b>Menu</b> icon (bottom-left) anytime for /menu, /on, /off, or /reset.",
         reply_markup=ReplyKeyboardRemove(),
@@ -336,7 +357,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         session["pending_photo"][target] = doc.file_id
         session["awaiting"] = None
         await update.message.reply_html(
-            f"<b>Photo Queued Successfully</b>\nTarget asset: <code>{esc(target)}</code>\n\n"
+            f"<b>Full-Resolution Photo Queued</b>\nTarget asset: <code>{esc(target)}</code>\n\n"
             + dashboard_summary_html(session),
             reply_markup=main_dashboard_keyboard(session),
         )
@@ -348,7 +369,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    status_msg = await update.message.reply_html("<b>Analyzing Project...</b>\nReading layers and embedded assets.")
+    status_msg = await update.message.reply_html("<b>Analyzing Project...</b>\nReading layers, coordinates, and embedded assets.")
     try:
         tg_file = await context.bot.get_file(doc.file_id)
         plp_bytes = bytes(await tg_file.download_as_bytearray())
@@ -395,7 +416,8 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         session["pending_photo"][target] = update.message.photo[-1].file_id
         session["awaiting"] = None
         await update.message.reply_html(
-            f"<b>Photo Queued Successfully</b>\nTarget asset: <code>{esc(target)}</code>\n\n"
+            f"<b>Photo Queued Successfully</b>\nTarget asset: <code>{esc(target)}</code>\n"
+            "<i>Tip: For maximum sharpness, send replacement images as File (Document).</i>\n\n"
             + dashboard_summary_html(session),
             reply_markup=main_dashboard_keyboard(session),
         )
@@ -407,7 +429,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def _looks_like_kv(text: str) -> bool:
-    return bool(re.search(r"^(name|dob|date|birth|arabic|ar|title|l\d+)\s*:", text, re.I | re.M))
+    return bool(re.search(r"^(name|full\s*name|english\s*name|dob|date|date\s*of\s*birth|birth|arabic|ar|title|l\d+)\s*:", text, re.I | re.M))
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -464,15 +486,15 @@ async def process_kv_input(update: Update, session: dict, text: str):
         if ":" not in line:
             continue
         k, v = line.split(":", 1)
-        key = k.strip().upper().replace(" ", "_")
+        key = re.sub(r"\s+", "_", k.strip().upper())
         val = v.strip()
         if key and val:
             kv[key] = val
 
     draft = {
-        "name_en": kv.get("NAME") or kv.get("NAME_EN") or kv.get("ENGLISH_NAME"),
-        "dob": kv.get("DOB") or kv.get("DATE") or kv.get("DATE_OF_BIRTH") or kv.get("BIRTH"),
-        "name_ar": kv.get("ARABIC") or kv.get("NAME_AR") or kv.get("AR"),
+        "name_en": kv.get("NAME") or kv.get("FULL_NAME") or kv.get("NAME_EN") or kv.get("ENGLISH_NAME"),
+        "dob": kv.get("DOB") or kv.get("DATE") or kv.get("DATE_OF_BIRTH") or kv.get("BIRTH") or kv.get("BIRTH_DATE"),
+        "name_ar": kv.get("ARABIC") or kv.get("NAME_AR") or kv.get("AR") or kv.get("ARABIC_NAME"),
         "extra": {},
     }
 
@@ -520,34 +542,74 @@ def _has_placeholder(session: dict, key_upper: str) -> bool:
 
 async def send_bulk_preview(update: Update, session: dict):
     d = session.get("draft_bulk") or {}
+    ad = session.get("auto_detected") or {}
     lines = ["<b>Review Changes Before Applying</b>"]
-    if d.get("name_en"):
-        lines.append(f"- English Name: <code>{esc(d['name_en'])}</code>")
-    if d.get("dob"):
-        lines.append(f"- Date of Birth: <code>{esc(d['dob'])}</code>")
-    if d.get("name_ar"):
-        lines.append(f"- Arabic Name (Auto): <code>{esc(d['name_ar'])}</code>")
-    if d.get("extra"):
-        lines.append(f"- Matched Custom Layers: <b>{len(d['extra'])}</b>")
+    matched_count = 0
+    unmapped_warnings = []
 
-    if len(lines) == 1:
+    for fk in ("name_en", "dob", "name_ar"):
+        val = d.get(fk)
+        if not val:
+            continue
+        title = FIELD_TITLES[fk]
+        info = ad.get(fk)
+        if info and 0 <= info["layer_id"] < len(session["layers"]):
+            lid = info["layer_id"]
+            old_txt = current_layer_text(session, lid)
+            new_txt = f"{info.get('prefix', '')}{val}"
+            lines.append(
+                f"- <b>{title}</b> (Layer #{lid + 1}):\n"
+                f"  <code>{esc(old_txt)}</code> -> <code>{esc(new_txt)}</code>"
+            )
+            matched_count += 1
+        else:
+            unmapped_warnings.append(f"- <b>{title}</b> (<code>{esc(val)}</code>) has no mapped layer!")
+
+    for lid_str, new_val in d.get("extra", {}).items():
+        lid = int(lid_str)
+        old_txt = current_layer_text(session, lid)
+        lines.append(
+            f"- <b>Layer #{lid + 1}</b>:\n"
+            f"  <code>{esc(old_txt)}</code> -> <code>{esc(new_val)}</code>"
+        )
+        matched_count += 1
+
+    if unmapped_warnings:
+        lines.append("")
+        lines.append("<b>Warning (Unmapped Fields):</b>")
+        lines.extend(unmapped_warnings)
+        lines.append("Tap <b>Map Name/DOB Layers</b> to assign them first.")
+
+    if matched_count == 0:
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("Map Name/DOB Layers", callback_data="menu:map")],
+            [InlineKeyboardButton("Edit All Texts", callback_data="menu:text:0")],
+            [InlineKeyboardButton("Back to Control Panel", callback_data="menu:main")],
+        ])
         await update.effective_message.reply_html(
-            "<b>No Matching Fields Found</b>\nSend details in this format:\n<pre>Name: Rahim Ahmed\nDOB: 15/08/2003</pre>"
+            "\n".join(lines) if unmapped_warnings else (
+                "<b>No Matching Fields Found</b>\nSend details in this format:\n"
+                "<pre>Name: Rahim Ahmed\nDOB: 15/08/2003</pre>"
+            ),
+            reply_markup=kb,
         )
         return
 
-    kb = InlineKeyboardMarkup([
+    kb_rows = [
         [
             InlineKeyboardButton("Apply & Export PLP", callback_data="bulk:export_plp"),
-            InlineKeyboardButton("Apply & Export PNG", callback_data="bulk:export_png"),
+            InlineKeyboardButton("Apply & Export HD PNG", callback_data="bulk:export_png"),
         ],
         [
             InlineKeyboardButton("Apply (Continue Editing)", callback_data="bulk:apply"),
             InlineKeyboardButton("Fix Arabic Name", callback_data="bulk:edit_ar"),
         ],
-        [InlineKeyboardButton("Cancel", callback_data="menu:main")],
-    ])
-    await update.effective_message.reply_html("\n".join(lines), reply_markup=kb)
+        [
+            InlineKeyboardButton("Wrong Layer? Remap", callback_data="menu:map"),
+            InlineKeyboardButton("Cancel", callback_data="menu:main"),
+        ],
+    ]
+    await update.effective_message.reply_html("\n".join(lines), reply_markup=InlineKeyboardMarkup(kb_rows))
 
 
 def _commit_bulk_draft(session: dict):
@@ -555,15 +617,12 @@ def _commit_bulk_draft(session: dict):
     if not d:
         return
     ad = session.get("auto_detected") or {}
-    if d.get("name_en") and ad.get("name_en"):
-        info = ad["name_en"]
-        session["pending_text"][str(info["layer_id"])] = f"{info['prefix']}{d['name_en']}"
-    if d.get("dob") and ad.get("dob"):
-        info = ad["dob"]
-        session["pending_text"][str(info["layer_id"])] = f"{info['prefix']}{d['dob']}"
-    if d.get("name_ar") and ad.get("name_ar"):
-        info = ad["name_ar"]
-        session["pending_text"][str(info["layer_id"])] = f"{info['prefix']}{d['name_ar']}"
+    for fk in ("name_en", "dob", "name_ar"):
+        val = d.get(fk)
+        info = ad.get(fk)
+        if val and info and 0 <= info["layer_id"] < len(session["layers"]):
+            prefix = info.get("prefix", "")
+            session["pending_text"][str(info["layer_id"])] = f"{prefix}{val}"
     for lid, val in d.get("extra", {}).items():
         session["pending_text"][str(lid)] = val
     session["draft_bulk"] = None
@@ -636,13 +695,101 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    if data == "toggle:res":
+        cur = session.get("resolution_mode", "hd")
+        idx = RES_ORDER.index(cur) if cur in RES_ORDER else 0
+        session["resolution_mode"] = RES_ORDER[(idx + 1) % len(RES_ORDER)]
+        await query.edit_message_text(
+            dashboard_summary_html(session),
+            parse_mode="HTML",
+            reply_markup=main_dashboard_keyboard(session),
+        )
+        return
+
+    if data == "menu:map":
+        ad = session.get("auto_detected") or {}
+        rows = []
+        for fk in ("name_en", "dob", "name_ar"):
+            info = ad.get(fk)
+            cur_txt = f"Layer #{info['layer_id'] + 1}" if info else "Not Set"
+            rows.append([InlineKeyboardButton(
+                f"Set {FIELD_TITLES[fk]} ({cur_txt})",
+                callback_data=f"map_pick:{fk}:0",
+            )])
+        rows.append([InlineKeyboardButton("Back to Control Panel", callback_data="menu:main")])
+        await query.edit_message_text(
+            "<b>Map Key Fields to Exact Layers</b>\n"
+            "If auto-detect selected the wrong layer for Name, Date of Birth, or Arabic Name, choose the exact layer below:",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(rows),
+        )
+        return
+
+    if data.startswith("map_pick:"):
+        _, fk, page_s = data.split(":")
+        page = int(page_s)
+        per_page = 8
+        total = len(session["layers"])
+        start = page * per_page
+        chunk = session["layers"][start : start + per_page]
+
+        rows = [
+            [InlineKeyboardButton(
+                f"{l['id'] + 1}. {short_label(current_layer_text(session, l['id']))}",
+                callback_data=f"map_set:{fk}:{l['id']}",
+            )]
+            for l in chunk
+        ]
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("Previous", callback_data=f"map_pick:{fk}:{page - 1}"))
+        if start + per_page < total:
+            nav.append(InlineKeyboardButton("Next", callback_data=f"map_pick:{fk}:{page + 1}"))
+        if nav:
+            rows.append(nav)
+        rows.append([InlineKeyboardButton("Back", callback_data="menu:map")])
+
+        await query.edit_message_text(
+            f"<b>Select the exact layer for {esc(FIELD_TITLES.get(fk, fk))}:</b>",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(rows),
+        )
+        return
+
+    if data.startswith("map_set:"):
+        _, fk, lid_s = data.split(":")
+        lid = int(lid_s)
+        layer_txt = current_layer_text(session, lid)
+        # Preserve inline label prefix if present (e.g. "Name: " or "DOB: ")
+        prefix = ""
+        m = re.match(r"^(\s*(?:(?:full\s*)?name|date\s*(?:of|f)?\s*birth|d\.?\s*o\.?\s*b\.?|birth\s*date|الاسم|الإسم)\s*[:\-]\s*)(.+)$", layer_txt, re.I)
+        if m:
+            prefix = m.group(1)
+            cur_val = m.group(2).strip()
+        else:
+            cur_val = layer_txt.strip()
+
+        session["auto_detected"][fk] = {
+            "layer_id": lid,
+            "prefix": prefix,
+            "current": cur_val,
+            "confidence": "manual",
+        }
+        await query.edit_message_text(
+            f"<b>{esc(FIELD_TITLES.get(fk, fk))}</b> mapped to <b>Layer #{lid + 1}</b> (<code>{esc(layer_txt)}</code>).\n\n"
+            + dashboard_summary_html(session),
+            parse_mode="HTML",
+            reply_markup=main_dashboard_keyboard(session),
+        )
+        return
+
     if data == "menu:quick":
         session["awaiting"] = {"type": "quick", "target": None}
         await query.edit_message_text(
-            "<b>Quick Edit Mode (Auto Arabic)</b>\n\n"
+            "<b>Quick Edit Mode</b>\n\n"
             "Send your new details in a single message:\n"
             "<pre>Name: Rahim Ahmed\nDOB: 15/08/2003</pre>\n"
-            "Arabic name will be generated automatically with a confirmation preview.\n"
+            "Arabic name will be generated automatically if an Arabic Name layer is mapped.\n"
             "To specify Arabic manually, add a 3rd line: <code>Arabic: ...</code>",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Back to Control Panel", callback_data="menu:main")]]),
@@ -654,7 +801,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(
             "<b>Bulk & Placeholder Edit Mode</b>\n\n"
             "Send multiple <code>Key: Value</code> lines in one message:\n"
-            "- Auto Fields: <code>Name:</code>, <code>DOB:</code>, <code>Arabic:</code>\n"
+            "- Mapped Fields: <code>Name:</code>, <code>DOB:</code>, <code>Arabic:</code>\n"
             "- Template Tags: <code>TITLE:</code>, <code>DATE:</code> (replaces <code>{TITLE}</code>, <code>{DATE}</code>)\n"
             "- Direct Layer Index: <code>L1: New Text</code>, <code>L2: New Text</code>",
             parse_mode="HTML",
@@ -721,9 +868,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             img_bytes = parsed["files"].get(p["entry_name"])
             if not img_bytes:
                 continue
+            dims = f"{p['width']}x{p['height']} px" if p.get("width") and p.get("height") else "Unknown"
             await query.message.reply_photo(
                 photo=img_bytes,
-                caption=f"<b>Photo {p['index']}</b>\nAsset: <code>{esc(p['entry_name'])}</code>",
+                caption=f"<b>Photo {p['index']}</b> ({dims})\nAsset: <code>{esc(p['entry_name'])}</code>",
                 parse_mode="HTML",
                 reply_markup=InlineKeyboardMarkup([[
                     InlineKeyboardButton(f"Replace Photo {p['index']}", callback_data=f"pick_photo:{idx}")
@@ -742,7 +890,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.reply_html(
             f"<b>Replacing Photo {photo['index']}</b>\n"
             f"Target asset: <code>{esc(photo['entry_name'])}</code>\n\n"
-            "Send your new image now (as Photo or File):",
+            "Send your new image now as a <b>File (Document)</b> for full HD resolution, or as a normal Photo:",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="menu:main")]]),
         )
         return
@@ -837,7 +985,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def run_export(query, context: ContextTypes.DEFAULT_TYPE, session: dict, mode: str):
-    label = "PNG Image" if mode == "png" else "Edited PLP File"
+    label = "HD PNG Image" if mode == "png" else "Edited PLP File"
     status = await query.message.reply_html(f"<b>Exporting {label}...</b>\nApplying all queued changes.")
     try:
         orig_bytes = await load_plp_bytes(context, session)
@@ -865,16 +1013,18 @@ async def run_export(query, context: ContextTypes.DEFAULT_TYPE, session: dict, m
                 reply_markup=main_dashboard_keyboard(session),
             )
         else:
-            png_bytes = render_plp_to_png(edited_plp, session, font_map)
-            await query.message.reply_photo(
-                photo=png_bytes,
-                caption="<b>PNG Preview</b> (Telegram compressed)",
-                parse_mode="HTML",
+            res_mode = session.get("resolution_mode", "hd")
+            png_bytes, out_w, out_h = render_plp_to_png_info(
+                edited_plp, session, font_map, resolution_mode=res_mode
             )
             await query.message.reply_document(
                 document=png_bytes,
-                filename=f"{base_name}_edited.png",
-                caption="<b>Export Complete</b>\nFull-resolution PNG image generated from your edited .plp project.",
+                filename=f"{base_name}_HD.png",
+                caption=(
+                    f"<b>Full-Resolution PNG Ready</b>\n"
+                    f"Resolution: <b>{out_w} x {out_h} px</b> (300 DPI, Lossless PNG)\n"
+                    f"Download this file directly for maximum sharpness."
+                ),
                 parse_mode="HTML",
                 reply_markup=main_dashboard_keyboard(session),
             )
