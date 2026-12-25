@@ -7,10 +7,10 @@ compatibility_date = "2025-01-01"
 # Then paste the returned "id" below.
 [[kv_namespaces]]
 binding = "PLP_SESSIONS"
-id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+id = "1efb5f662ed445be89835de5cdf96e21"
 
 [vars]
 # Optional: protect your webhook endpoint with a random secret token
 # Set TELEGRAM_BOT_TOKEN as a secret via: npx wrangler secret put TELEGRAM_BOT_TOKEN
-WEBHOOK_SECRET = "change-this-to-a-random-string"
+WEBHOOK_SECRET = "plpbot2026xyz"
 SESSION_TTL_SECONDS = "86400"
