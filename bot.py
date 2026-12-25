@@ -623,6 +623,9 @@ def _commit_bulk_draft(session: dict):
         if val and info and 0 <= info["layer_id"] < len(session["layers"]):
             prefix = info.get("prefix", "")
             session["pending_text"][str(info["layer_id"])] = f"{prefix}{val}"
+            for ex_id in info.get("extra_layer_ids", []):
+                if 0 <= ex_id < len(session["layers"]):
+                    session["pending_text"][str(ex_id)] = val
     for lid, val in d.get("extra", {}).items():
         session["pending_text"][str(lid)] = val
     session["draft_bulk"] = None
