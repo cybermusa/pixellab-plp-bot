@@ -1,69 +1,57 @@
-# PixelLab (.plp) Telegram Bot on Cloudflare Workers (Zero-AI, 100% Free)
+# Direct PNG Template Telegram Bot (Zero-AI, 100% Free)
 
-A lightweight, production-ready Telegram Bot to edit PixelLab (`.plp`) files on Cloudflare Workers Free Tier + Cloudflare KV, with zero AI/LLM APIs.
+Generates ready-to-use high-resolution **PNG** images directly in Telegram from your blank PixelLab template (`assets/template.png`), with:
+- Automatic English Name -> Arabic Name transliteration (no AI)
+- Proper Arabic RTL letter joining (`arabic-reshaper` + `python-bidi`)
+- Automatic photo center-cropping & rounded corners
+- Built-in `/grid` command to visually find exact `(x, y)` pixel coordinates
 
-## Features
-- **Zero-Binary KV State:** Stores only Telegram `file_id`s and small JSON edits in KV; applies all changes in one pass on Export.
-- **Fast Store-Mode Re-packing (`level: 0`):** Uses `fflate` with `level: 0` so 1-2 MB `.plp` files re-pack well within Cloudflare Workers' 10ms CPU limit.
-- **Smart Auto-Detection:** Automatically finds English Name, Date of Birth (including typos like `Date f Birth`), and Arabic Name (`الاسم`), supporting both single-layer (`Name: Musa Talukder`) and split adjacent layers (`Name:` + `Musa Talukder`).
-- **Auto Arabic Transliteration (No AI):** Send just `Name:` and `DOB:`, and the bot auto-fills the Arabic name via a free public translation endpoint with a quick preview before export.
-- **Edit Text + Bijoy Toggle:** Preserves all original styles (font, size, color, shadow, stroke, position, RTL) and includes a pure-JS Bengali Unicode-to-Bijoy converter.
-- **Replace Photo:** Sends previews of embedded images with numbered buttons (`Photo 1`, `Photo 2`, etc.).
-- **Change Font:** Embeds `.ttf`/`.otf` fonts from GitHub raw URLs or KV and updates the layer font reference.
+## Folder Structure
+Put your blank PixelLab PNG and `.ttf` fonts inside `assets/`:
+```text
+png-template-bot/
+  bot.py
+  renderer.py
+  translate.py
+  config.json
+  requirements.txt
+  assets/
+    template.png            <-- Export blank template (no Name/DOB/Arabic/Photo) from PixelLab
+    fonts/
+      Roboto-Bold.ttf       <-- Your English font
+      Cairo-Bold.ttf        <-- Your Arabic font
+```
 
-## Quick Edit Input Format (In Telegram)
-After uploading a `.plp` file, send:
+## Deploy 100% Free on Render.com (via GitHub)
+1. Upload this project (including your `assets/template.png` and `.ttf` fonts) to a GitHub repo.
+2. Go to https://render.com -> **New +** -> **Web Service** -> connect your GitHub repo.
+3. Settings:
+   - **Runtime:** Python 3
+   - **Build Command:** `pip install -r requirements.txt`
+   - **Start Command:** `python bot.py`
+   - **Instance Type:** Free
+4. Under **Environment Variables**, add:
+   - Key: `TELEGRAM_BOT_TOKEN`
+   - Value: your `@BotFather` token
+5. Click **Create Web Service**.
+
+## Run Locally / on Termux (Android)
+```bash
+pip install -r requirements.txt
+export TELEGRAM_BOT_TOKEN="your_bot_token_here"
+python bot.py
+```
+
+## How to Set Exact Coordinates (Takes 1 Minute)
+1. Start the bot and send `/grid`.
+2. The bot sends back `template_grid.png` with Red X lines, Blue Y lines, and a Green box for the photo.
+3. Read the `(x, y)` coordinates where Name, DOB, Arabic Name, and Photo should appear.
+4. Update `config.json` on GitHub and commit (Render auto-redeployes in 1 minute).
+
+## Daily Usage in Telegram
+Send a **Photo** with this 2-line caption:
 ```text
 Name: Rahim Ahmed
 DOB: 15/08/2003
 ```
-Optional 3rd line if you want to override the auto-generated Arabic name:
-```text
-Name: Rahim Ahmed
-DOB: 15/08/2003
-Arabic: رحيم أحمد
-```
-
-## Setup & Deployment (Wrangler)
-
-### 1. Install dependencies
-```bash
-npm install
-```
-
-### 2. Login to Cloudflare
-```bash
-npx wrangler login
-```
-
-### 3. Create KV Namespace
-```bash
-npx wrangler kv namespace create PLP_SESSIONS
-```
-Copy the returned `id` and paste it into `wrangler.toml` under `[[kv_namespaces]]`.
-
-### 4. Set your Telegram Bot Token (from @BotFather)
-```bash
-npx wrangler secret put TELEGRAM_BOT_TOKEN
-```
-Also update `WEBHOOK_SECRET` in `wrangler.toml` to a random secret string.
-
-### 5. Deploy to Cloudflare Workers
-```bash
-npm run deploy
-```
-Copy your deployed Worker URL (for example: `https://pixellab-plp-telegram-bot.<your-subdomain>.workers.dev`).
-
-### 6. Set the Telegram Webhook
-Run this command in your terminal (replace `<BOT_TOKEN>`, `<WORKER_URL>`, and `<WEBHOOK_SECRET>`):
-```bash
-curl -X POST "https://api.telegram.org/bot<BOT_TOKEN>/setWebhook" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "url": "<WORKER_URL>",
-    "secret_token": "<WEBHOOK_SECRET>"
-  }'
-```
-
-### 7. Customizing Fonts
-Edit `src/fonts.js` to add GitHub raw URLs for your favorite Bengali, Arabic, or English `.ttf`/`.otf` fonts.
+Tap **Generate PNG Now** and the bot replies with your final full-quality `.png` file!

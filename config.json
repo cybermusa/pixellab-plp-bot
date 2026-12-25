@@ -1,0 +1,45 @@
+{
+  "template_path": "assets/template.png",
+  "fonts": {
+    "en": "assets/fonts/Roboto-Bold.ttf",
+    "ar": "assets/fonts/Cairo-Bold.ttf"
+  },
+  "photo_box": {
+    "enabled": true,
+    "x": 100,
+    "y": 150,
+    "width": 260,
+    "height": 320,
+    "border_radius": 16
+  },
+  "fields": {
+    "name_en": {
+      "prefix": "Name: ",
+      "x": 420,
+      "y": 210,
+      "font": "en",
+      "font_size": 36,
+      "color": "#111111",
+      "align": "left"
+    },
+    "dob": {
+      "prefix": "Date of Birth: ",
+      "x": 420,
+      "y": 280,
+      "font": "en",
+      "font_size": 32,
+      "color": "#222222",
+      "align": "left"
+    },
+    "name_ar": {
+      "prefix": "الاسم : ",
+      "x": 920,
+      "y": 350,
+      "font": "ar",
+      "font_size": 38,
+      "color": "#111111",
+      "align": "right",
+      "rtl": true
+    }
+  }
+}
