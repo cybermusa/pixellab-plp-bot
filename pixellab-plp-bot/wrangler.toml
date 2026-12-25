@@ -1,0 +1,16 @@
+name = "pixellab-plp-telegram-bot"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+# Cloudflare KV namespace for lightweight session state (no binary files stored)
+# Run: npx wrangler kv namespace create PLP_SESSIONS
+# Then paste the returned "id" below.
+[[kv_namespaces]]
+binding = "PLP_SESSIONS"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+
+[vars]
+# Optional: protect your webhook endpoint with a random secret token
+# Set TELEGRAM_BOT_TOKEN as a secret via: npx wrangler secret put TELEGRAM_BOT_TOKEN
+WEBHOOK_SECRET = "change-this-to-a-random-string"
+SESSION_TTL_SECONDS = "86400"
