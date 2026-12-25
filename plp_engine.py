@@ -1,4 +1,4 @@
-"""Full PixelLab (.plp) parser, Smart Auto-Detector, Lossless Re-packer, and Direct PNG Renderer."""
+"""Full PixelLab (.plp) parser (schema-resilient), Auto-Detector, Lossless Re-packer, and PNG Renderer."""
 
 import io
 import json
@@ -8,15 +8,26 @@ import zipfile
 
 import arabic_reshaper
 from bidi.algorithm import get_display
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFont
 
 from fonts import fetch_font_bytes, get_font_by_id
 
-FONT_KEYS = ("font", "fontPath", "fontName", "typeface", "customFont")
-X_KEYS = ("x", "posX", "tx", "left", "translateX")
-Y_KEYS = ("y", "posY", "ty", "top", "translateY")
-SIZE_KEYS = ("size", "textSize", "fontSize")
-COLOR_KEYS = ("color", "textColor", "fillColor")
+TEXT_KEYS = {
+    "text", "txt", "mtext", "textstring", "text_content",
+    "content", "string", "str", "label", "value", "t",
+}
+FONT_KEYS = ("font", "fontPath", "fontName", "typeface", "customFont", "f")
+X_KEYS = ("x", "posX", "tx", "left", "translateX", "px")
+Y_KEYS = ("y", "posY", "ty", "top", "translateY", "py")
+SIZE_KEYS = ("size", "textSize", "fontSize", "s")
+COLOR_KEYS = ("color", "textColor", "fillColor", "c")
+
+SKIP_ENUM_VALUES = {
+    "true", "false", "null", "none", "normal", "bold", "italic", "bold_italic",
+    "left", "right", "center", "top", "bottom", "solid", "linear", "radial",
+    "default", "sans-serif", "serif", "monospace", "auto", "fill", "stroke",
+    "text", "image", "sticker", "shape", "arrow", "draw", "bezier", "preset",
+}
 
 
 def detect_image_mime(data: bytes, entry_name: str = "") -> tuple[str, str] | None:
@@ -35,20 +46,24 @@ def detect_image_mime(data: bytes, entry_name: str = "") -> tuple[str, str] | No
 
 
 def _read_num(obj: dict, keys: tuple[str, ...]) -> float | None:
+    if not isinstance(obj, dict):
+        return None
     for k in keys:
         v = obj.get(k)
-        if isinstance(v, (int, float)):
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
             return float(v)
     pos = obj.get("position")
     if isinstance(pos, dict):
         for k in keys:
             v = pos.get(k)
-            if isinstance(v, (int, float)):
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
                 return float(v)
     return None
 
 
 def _find_font_field(obj: dict) -> tuple[str | None, str | None]:
+    if not isinstance(obj, dict):
+        return (None, None)
     for k in FONT_KEYS:
         if isinstance(obj.get(k), str):
             return (k, obj[k])
@@ -59,10 +74,16 @@ def _android_int_to_rgba(val) -> tuple[int, int, int, int]:
     if isinstance(val, str):
         s = val.strip().lstrip("#")
         if len(s) == 6:
-            return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16), 255)
+            try:
+                return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16), 255)
+            except ValueError:
+                pass
         if len(s) == 8:
-            return (int(s[2:4], 16), int(s[4:6], 16), int(s[6:8], 16), int(s[0:2], 16))
-    if isinstance(val, int):
+            try:
+                return (int(s[2:4], 16), int(s[4:6], 16), int(s[6:8], 16), int(s[0:2], 16))
+            except ValueError:
+                pass
+    if isinstance(val, int) and not isinstance(val, bool):
         u = val & 0xFFFFFFFF
         a = (u >> 24) & 0xFF
         r = (u >> 16) & 0xFF
@@ -72,46 +93,95 @@ def _android_int_to_rgba(val) -> tuple[int, int, int, int]:
     return (20, 20, 20, 255)
 
 
-def _extract_text_layers(root) -> list[dict]:
-    layers = []
+def _is_human_readable_text(val: str) -> bool:
+    s = val.strip()
+    if not s or len(s) > 300:
+        return False
+    low = s.lower()
+    if low in SKIP_ENUM_VALUES:
+        return False
+    # Skip file paths, asset filenames, URLs
+    if re.search(r"\.(png|jpe?g|webp|ttf|otf|plp|json|xml|svg|gif)$", low):
+        return False
+    if low.startswith(("http://", "https://", "/", "storage/", "emulated/", "fonts/", "images/", "data:")):
+        return False
+    # Skip hex colors or pure hex/UUID hashes
+    if re.fullmatch(r"#?[0-9a-f]{6,8}", low):
+        return False
+    if re.fullmatch(r"[0-9a-f\-]{16,}", low):
+        return False
+    # Skip pure numbers (unless formatted like a date 10/01/2005)
+    if re.fullmatch(r"[\d\.\-\+,]+", s) and not re.search(r"\d{1,2}[\/\-.]\d{1,2}[\/\-.]\d{2,4}", s):
+        return False
+    # Skip single snake_case or ALL_CAPS technical tokens (e.g. ALIGN_CENTER, text_layer)
+    if " " not in s and re.fullmatch(r"[A-Z0-9_]{3,}", s):
+        return False
+    if " " not in s and "_" in s and re.fullmatch(r"[a-z0-9_]+", s):
+        return False
+    # Accept if it contains Arabic/Bengali/Devanagari/non-ASCII letters, date, or Latin words
+    if re.search(r"[\u0600-\u06FF\u0980-\u09FF\u0900-\u097F]", s):
+        return True
+    if re.search(r"\d{1,2}[\/\-.]\d{1,2}[\/\-.]\d{2,4}", s):
+        return True
+    if re.search(r"[A-Za-z]{2,}", s):
+        return True
+    return False
 
-    def walk(node, path):
+
+def _extract_text_layers(root) -> list[dict]:
+    tier1_layers = []
+    tier2_layers = []
+
+    def make_entry(layers_list, path, parent_obj, parent_path, txt):
+        font_key, font_val = _find_font_field(parent_obj)
+        color_raw = None
+        if isinstance(parent_obj, dict):
+            for ck in COLOR_KEYS:
+                if ck in parent_obj:
+                    color_raw = parent_obj[ck]
+                    break
+        layers_list.append({
+            "id": len(layers_list),
+            "path": list(path),
+            "parent_path": list(parent_path),
+            "text": txt,
+            "x": _read_num(parent_obj, X_KEYS),
+            "y": _read_num(parent_obj, Y_KEYS),
+            "size": _read_num(parent_obj, SIZE_KEYS),
+            "color": color_raw,
+            "font_key": font_key,
+            "font_val": font_val,
+        })
+
+    def walk(node, path, parent_obj=None, parent_path=None):
         if isinstance(node, list):
             for idx, item in enumerate(node):
-                walk(item, path + [idx])
-            return
-        if not isinstance(node, dict):
+                walk(item, path + [idx], node, path)
             return
 
-        txt = node.get("text")
-        if isinstance(txt, str) and txt.strip():
-            font_key, font_val = _find_font_field(node)
-            color_raw = None
-            for ck in COLOR_KEYS:
-                if ck in node:
-                    color_raw = node[ck]
-                    break
-            layers.append({
-                "id": len(layers),
-                "path": path + ["text"],
-                "parent_path": list(path),
-                "text": txt,
-                "x": _read_num(node, X_KEYS),
-                "y": _read_num(node, Y_KEYS),
-                "size": _read_num(node, SIZE_KEYS),
-                "color": color_raw,
-                "font_key": font_key,
-                "font_val": font_val,
-            })
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if isinstance(v, str):
+                    if k.lower() in TEXT_KEYS and _is_human_readable_text(v):
+                        make_entry(tier1_layers, path + [k], node, path, v)
+                    elif _is_human_readable_text(v):
+                        # Skip keys that clearly hold font/image/file names
+                        if not re.search(r"(font|path|file|img|image|src|uri|url|id|uuid|type|mode|align|style|name_id)", k, re.I):
+                            make_entry(tier2_layers, path + [k], node, path, v)
+                elif isinstance(v, (dict, list)):
+                    walk(v, path + [k], node, path)
+            return
 
-        for k, v in node.items():
-            if k == "text":
-                continue
-            if isinstance(v, (dict, list)):
-                walk(v, path + [k])
+        if isinstance(node, str) and parent_path is not None and _is_human_readable_text(node):
+            make_entry(tier2_layers, path, parent_obj, parent_path, node)
 
     walk(root, [])
-    return layers
+
+    # Prefer Tier 1 (explicit text keys) if found; otherwise fall back to Tier 2 (universal text finder)
+    chosen = tier1_layers if tier1_layers else tier2_layers
+    for i, item in enumerate(chosen):
+        item["id"] = i
+    return chosen
 
 
 def _try_parse_json(data: bytes):
@@ -129,29 +199,25 @@ def _try_parse_json(data: bytes):
 def _find_preset_entry(files: dict[str, bytes]) -> tuple[str, object] | None:
     names = [n for n in files.keys() if not n.endswith("/")]
 
-    patterns = [
-        r"(^|/)preset\.plp$",
-        r"(^|/)(preset|project|data|text)(\.json|\.txt|\.plp)?$",
-        r"\.(plp|json)$",
-    ]
-    for pat in patterns:
-        for n in names:
-            if re.search(pat, n, re.I):
-                parsed = _try_parse_json(files[n])
-                if parsed is not None:
-                    return (n, parsed)
+    # Score all valid JSON entries and pick the one with the most extracted text layers
+    best = None
+    best_score = -1
 
-    # Content-based fallback
     for n in names:
         if re.search(r"\.(png|jpe?g|webp|ttf|otf|woff2?)$", n, re.I):
             continue
         if detect_image_mime(files[n], n):
             continue
         parsed = _try_parse_json(files[n])
-        if parsed is not None:
-            return (n, parsed)
+        if parsed is None:
+            continue
+        layers = _extract_text_layers(parsed)
+        score = len(layers) * 10 + (5 if re.search(r"(preset|project|data|text)", n, re.I) else 0)
+        if score > best_score:
+            best_score = score
+            best = (n, parsed)
 
-    return None
+    return best
 
 
 def _find_adjacent_layer(label: dict, layers: list[dict], direction: str, filter_fn=None):
@@ -196,7 +262,7 @@ def detect_core_fields(layers: list[dict]) -> dict:
                 result["name_en"] = {"layer_id": adj["id"], "prefix": "", "current": adj["text"].strip()}
                 break
 
-    # 2. Date of Birth (supports typos like "Date f Birth :")
+    # 2. Date of Birth
     dob_inline = re.compile(r"^(\s*(?:date\s*(?:of|f)?\s*birth|d\.?\s*o\.?\s*b\.?|birth\s*date)\s*[:\-]\s*)(.+)$", re.I)
     dob_label = re.compile(r"^\s*(?:date\s*(?:of|f)?\s*birth|d\.?\s*o\.?\s*b\.?|birth\s*date)\s*[:\-]?\s*$", re.I)
     date_re = re.compile(r"\b(?:\d{1,2}[\/\-.]\d{1,2}[\/\-.]\d{2,4}|\d{4}[\/\-.]\d{1,2}[\/\-.]\d{1,2})\b")
@@ -239,7 +305,6 @@ def detect_core_fields(layers: list[dict]) -> dict:
                 result["name_ar"] = {"layer_id": adj["id"], "prefix": "", "current": adj["text"].strip()}
                 break
 
-    # Fallback: if no Arabic label found, pick the first standalone Arabic-script text layer
     if not result["name_ar"]:
         for layer in layers:
             if has_ar(layer["text"]) and not ar_label.match(layer["text"]):
@@ -313,12 +378,10 @@ def repack_plp(
     preset_name = session["preset_name"]
     preset_json = json.loads(files[preset_name].decode("utf-8"))
 
-    # 1. Text edits
     for layer_id_str, new_text in session.get("pending_text", {}).items():
         layer = session["layers"][int(layer_id_str)]
         _set_by_path(preset_json, layer["path"], new_text)
 
-    # 2. Font edits
     has_fonts_dir = any(k.startswith("fonts/") for k in files.keys())
     for layer_id, (file_name, font_bytes) in font_replacements.items():
         layer = session["layers"][int(layer_id)]
@@ -328,7 +391,6 @@ def repack_plp(
         if isinstance(parent, dict):
             parent[layer["font_key"] or "font"] = arc_path
 
-    # 3. Photo edits
     for entry_name, img_bytes in photo_replacements.items():
         if entry_name in files:
             files[entry_name] = img_bytes
@@ -372,14 +434,11 @@ def render_plp_to_png(
     session: dict,
     font_replacements: dict[int, tuple[str, bytes]],
 ) -> bytes:
-    """Best-effort 2D PNG renderer directly from the edited .plp archive."""
     parsed = parse_plp_bytes(edited_plp_bytes)
     files = parsed["files"]
     photos = parsed["photos"]
 
-    # Pick the largest embedded image as base canvas (background)
     canvas = None
-    bg_entry = None
     best_area = 0
     for p in photos:
         try:
@@ -388,7 +447,6 @@ def render_plp_to_png(
             if area > best_area:
                 best_area = area
                 canvas = im
-                bg_entry = p["entry_name"]
         except Exception:
             continue
 
@@ -397,7 +455,6 @@ def render_plp_to_png(
 
     draw = ImageDraw.Draw(canvas)
 
-    # Draw every text layer at its recorded (x, y) coordinate
     for layer in parsed["layers"]:
         txt = layer["text"]
         if not txt.strip():
@@ -418,7 +475,6 @@ def render_plp_to_png(
         x = layer["x"] if layer["x"] is not None else 40
         y = layer["y"] if layer["y"] is not None else 40 + layer["id"] * 50
 
-        # Scale normalized 0..1 coordinates if PixelLab stored relative positions
         if 0 <= x <= 1.0 and 0 <= y <= 1.0:
             x = x * canvas.width
             y = y * canvas.height

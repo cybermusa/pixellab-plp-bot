@@ -1,12 +1,9 @@
 """Professional PixelLab (.plp) Editor Telegram Bot for Render.com (Zero-AI, 100% Free).
 
-Features:
-- Persistent Bottom Menu + Inline Interactive Dashboard
-- Edit ALL text layers, replace ALL embedded photos, embed custom .ttf/.otf fonts
-- Smart Auto-Detection for English Name, Date of Birth, and Arabic Name
-- Automatic free English-to-Arabic transliteration with preview confirmation
-- Dual Export: Lossless .plp AND Direct PNG render
-- Manual ON/OFF controls + 10-minute automatic Sleep Mode
+Fixed:
+- Removed auto-open bottom ReplyKeyboard (uses clean Telegram Menu button + Inline Buttons only)
+- Added 120s read/write timeouts + local /tmp cache so large 5-15 MB PLP/PNG exports never time out
+- Full universal text layer detection + photo replacement + font embedding + ON/OFF & 10-min Auto-Sleep
 """
 
 import asyncio
@@ -22,8 +19,7 @@ from telegram import (
     BotCommand,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    KeyboardButton,
-    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
     Update,
 )
 from telegram.ext import (
@@ -47,8 +43,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 IDLE_TIMEOUT_SECONDS = 600  # 10 minutes auto-sleep
-
-# Per-chat session store in memory (lightweight, stores Telegram file_ids + edit queues)
+CACHE_DIR = "/tmp/plp_cache"
 SESSIONS: dict[int, dict] = {}
 
 
@@ -58,15 +53,16 @@ def new_session() -> dict:
         "last_active": time.time(),
         "plp_file_id": None,
         "plp_file_name": "project.plp",
+        "plp_cache_path": None,
         "preset_name": None,
         "layers": [],
         "photos": [],
         "auto_detected": {},
-        "pending_text": {},   # { layer_id_str: new_text }
-        "pending_photo": {},  # { entry_name: telegram_file_id }
-        "pending_font": {},   # { layer_id_str: font_id }
+        "pending_text": {},
+        "pending_photo": {},
+        "pending_font": {},
         "bijoy_mode": False,
-        "awaiting": None,     # { type, target }
+        "awaiting": None,
         "draft_bulk": None,
     }
 
@@ -94,17 +90,6 @@ def esc(val) -> str:
 def short_label(text: str, limit: int = 34) -> str:
     one = " ".join(str(text or "").split())
     return one if len(one) <= limit else one[: limit - 1] + "..."
-
-
-def bottom_menu_keyboard() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        [
-            [KeyboardButton("Open Menu"), KeyboardButton("Quick Edit Guide")],
-            [KeyboardButton("Bot ON"), KeyboardButton("Bot OFF (Sleep)")],
-        ],
-        resize_keyboard=True,
-        is_persistent=True,
-    )
 
 
 def wake_inline_keyboard() -> InlineKeyboardMarkup:
@@ -177,8 +162,22 @@ def dashboard_summary_html(session: dict) -> str:
             lines.append(f"- Arabic Name: <code>{esc(current_layer_text(session, lid))}</code>")
 
     lines.append("")
-    lines.append("Select an action from the menu below:")
+    lines.append("Select an action below:")
     return "\n".join(lines)
+
+
+async def load_plp_bytes(context: ContextTypes.DEFAULT_TYPE, session: dict) -> bytes:
+    cache_path = session.get("plp_cache_path")
+    if cache_path and os.path.exists(cache_path):
+        with open(cache_path, "rb") as f:
+            return f.read()
+    tg_file = await context.bot.get_file(session["plp_file_id"])
+    data = bytes(await tg_file.download_as_bytearray())
+    if cache_path:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        with open(cache_path, "wb") as f:
+            f.write(data)
+    return data
 
 
 def start_health_server():
@@ -211,8 +210,8 @@ async def idle_watcher(app: Application):
                         chat_id=chat_id,
                         text=(
                             "<b>Auto-Sleep Activated</b>\n"
-                            "No activity detected for 10 minutes. The bot is now OFF to keep your workspace clean.\n\n"
-                            "Tap below or press <b>Bot ON</b> anytime to resume."
+                            "No activity for 10 minutes. The bot is now OFF.\n\n"
+                            "Tap below or use <b>/on</b> from the Menu icon anytime to resume."
                         ),
                         parse_mode="HTML",
                         reply_markup=wake_inline_keyboard(),
@@ -223,37 +222,35 @@ async def idle_watcher(app: Application):
 
 async def post_init(app: Application):
     await app.bot.set_my_commands([
-        BotCommand("start", "Start bot and view instructions"),
         BotCommand("menu", "Open project control panel"),
-        BotCommand("on", "Wake up / turn ON the bot"),
-        BotCommand("off", "Sleep / turn OFF the bot"),
+        BotCommand("start", "Start bot and view instructions"),
+        BotCommand("on", "Turn ON / wake up the bot"),
+        BotCommand("off", "Turn OFF / sleep the bot"),
         BotCommand("reset", "Clear current project session"),
     ])
     asyncio.create_task(idle_watcher(app))
-
-
-async def send_welcome(update: Update):
-    text = (
-        "<b>PixelLab (.plp) Professional Editor Bot</b>\n"
-        "Status: <b>ONLINE</b> (Auto-Sleep: 10 min)\n\n"
-        "<b>How to Use:</b>\n"
-        "1. Upload any <code>.plp</code> project file directly to this chat.\n"
-        "2. Use the Control Panel buttons to edit <b>any text layer</b>, replace <b>any image</b>, or change <b>fonts</b>.\n"
-        "3. Export your finished work as a lossless <b>.plp</b> file or a direct <b>.png</b> image.\n\n"
-        "<b>Quick Edit Format (Auto Arabic Included):</b>\n"
-        "<pre>Name: Rahim Ahmed\nDOB: 15/08/2003</pre>\n"
-        "Optional 3rd line to set Arabic manually:\n"
-        "<pre>Arabic: رحيم أحمد</pre>\n\n"
-        "Use the menu buttons below anytime to navigate."
-    )
-    await update.effective_message.reply_html(text, reply_markup=bottom_menu_keyboard())
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     session = get_session(update.effective_chat.id)
     session["active"] = True
     touch(session)
-    await send_welcome(update)
+
+    # First remove any old persistent bottom keyboard cleanly
+    await update.effective_message.reply_html(
+        "<b>PixelLab (.plp) Professional Editor Bot</b>\n"
+        "Status: <b>ONLINE</b> (Auto-Sleep: 10 min)\n\n"
+        "<b>How to Use:</b>\n"
+        "1. Upload any <code>.plp</code> project file directly to this chat.\n"
+        "2. Use the Control Panel buttons to edit <b>all text layers</b>, replace <b>any image</b>, or change <b>fonts</b>.\n"
+        "3. Export as a lossless <b>.plp</b> file or a direct <b>.png</b> image.\n\n"
+        "<b>Quick Edit Format (Auto Arabic Included):</b>\n"
+        "<pre>Name: Rahim Ahmed\nDOB: 15/08/2003</pre>\n"
+        "Optional 3rd line to set Arabic manually:\n"
+        "<pre>Arabic: رحيم أحمد</pre>\n\n"
+        "Tap the blue <b>Menu</b> icon (bottom-left) anytime for /menu, /on, /off, or /reset.",
+        reply_markup=ReplyKeyboardRemove(),
+    )
 
 
 async def cmd_on(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -262,14 +259,13 @@ async def cmd_on(update: Update, context: ContextTypes.DEFAULT_TYPE):
     touch(session)
     if session["plp_file_id"]:
         await update.effective_message.reply_html(
-            "<b>Bot Status: ONLINE</b>\nYour previous project is still loaded.\n\n"
-            + dashboard_summary_html(session),
+            "<b>Bot Status: ONLINE</b>\n\n" + dashboard_summary_html(session),
             reply_markup=main_dashboard_keyboard(session),
         )
     else:
         await update.effective_message.reply_html(
             "<b>Bot Status: ONLINE</b>\nUpload any <code>.plp</code> file to open the Control Panel.",
-            reply_markup=bottom_menu_keyboard(),
+            reply_markup=ReplyKeyboardRemove(),
         )
 
 
@@ -279,7 +275,7 @@ async def cmd_off(update: Update, context: ContextTypes.DEFAULT_TYPE):
     session["awaiting"] = None
     await update.effective_message.reply_html(
         "<b>Bot Status: OFF (Sleep Mode)</b>\n"
-        "All incoming messages are paused until you turn the bot back ON.",
+        "Incoming messages are paused until you turn the bot back ON.",
         reply_markup=wake_inline_keyboard(),
     )
 
@@ -296,7 +292,7 @@ async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not session["plp_file_id"]:
         await update.effective_message.reply_html(
             "<b>No Active Project</b>\nPlease upload a <code>.plp</code> file first to open the Control Panel.",
-            reply_markup=bottom_menu_keyboard(),
+            reply_markup=ReplyKeyboardRemove(),
         )
         return
     await update.effective_message.reply_html(
@@ -307,10 +303,16 @@ async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
+    old = SESSIONS.get(chat_id)
+    if old and old.get("plp_cache_path") and os.path.exists(old["plp_cache_path"]):
+        try:
+            os.remove(old["plp_cache_path"])
+        except OSError:
+            pass
     SESSIONS[chat_id] = new_session()
     await update.effective_message.reply_html(
         "<b>Session Reset Complete</b>\nUpload a new <code>.plp</code> file whenever you are ready.",
-        reply_markup=bottom_menu_keyboard(),
+        reply_markup=ReplyKeyboardRemove(),
     )
 
 
@@ -320,7 +322,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not is_awake(session):
         await update.message.reply_html(
-            "<b>Bot is Currently OFF</b>\nTap below or press <b>Bot ON</b> before uploading files.",
+            "<b>Bot is Currently OFF</b>\nTap below to wake up the bot before uploading files.",
             reply_markup=wake_inline_keyboard(),
         )
         return
@@ -329,7 +331,6 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     doc = update.message.document
     fname = doc.file_name or ""
 
-    # If user is replacing a photo by sending an image as a Document
     if session["awaiting"] and session["awaiting"]["type"] == "photo":
         target = session["awaiting"]["target"]
         session["pending_photo"][target] = doc.file_id
@@ -351,11 +352,18 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         tg_file = await context.bot.get_file(doc.file_id)
         plp_bytes = bytes(await tg_file.download_as_bytearray())
+
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        cache_path = os.path.join(CACHE_DIR, f"{chat_id}.plp")
+        with open(cache_path, "wb") as f:
+            f.write(plp_bytes)
+
         parsed = parse_plp_bytes(plp_bytes)
 
         fresh = new_session()
         fresh["plp_file_id"] = doc.file_id
         fresh["plp_file_name"] = fname
+        fresh["plp_cache_path"] = cache_path
         fresh["preset_name"] = parsed["preset_name"]
         fresh["layers"] = parsed["layers"]
         fresh["photos"] = parsed["photos"]
@@ -394,7 +402,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await update.message.reply_html(
             "<b>No Photo Slot Selected</b>\nOpen <b>Replace Photos</b> from the Control Panel first, then send your replacement image.",
-            reply_markup=main_dashboard_keyboard(session) if session["plp_file_id"] else bottom_menu_keyboard(),
+            reply_markup=main_dashboard_keyboard(session) if session["plp_file_id"] else None,
         )
 
 
@@ -407,23 +415,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     session = get_session(chat_id)
     text = (update.message.text or "").strip()
 
-    # Handle persistent bottom keyboard buttons
-    if text == "Bot ON":
-        await cmd_on(update, context)
-        return
-    if text == "Bot OFF (Sleep)":
-        await cmd_off(update, context)
-        return
-    if text == "Open Menu":
-        await cmd_menu(update, context)
-        return
-    if text == "Quick Edit Guide":
-        await send_welcome(update)
-        return
-
     if not is_awake(session):
         await update.message.reply_html(
-            "<b>Bot is Currently OFF</b>\nTap below or press <b>Bot ON</b> to activate.",
+            "<b>Bot is Currently OFF</b>\nTap below to wake up the bot.",
             reply_markup=wake_inline_keyboard(),
         )
         return
@@ -431,8 +425,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not session["plp_file_id"]:
         await update.message.reply_html(
-            "<b>No Active Project</b>\nUpload a <code>.plp</code> file first to start editing.",
-            reply_markup=bottom_menu_keyboard(),
+            "<b>No Active Project</b>\nUpload a <code>.plp</code> file first to open the Control Panel."
         )
         return
 
@@ -721,8 +714,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         await query.message.reply_html(f"<b>Loading {len(session['photos'])} Embedded Image(s)...</b>")
-        tg_file = await context.bot.get_file(session["plp_file_id"])
-        plp_bytes = bytes(await tg_file.download_as_bytearray())
+        plp_bytes = await load_plp_bytes(context, session)
         parsed = parse_plp_bytes(plp_bytes)
 
         for idx, p in enumerate(session["photos"][:10]):
@@ -848,8 +840,7 @@ async def run_export(query, context: ContextTypes.DEFAULT_TYPE, session: dict, m
     label = "PNG Image" if mode == "png" else "Edited PLP File"
     status = await query.message.reply_html(f"<b>Exporting {label}...</b>\nApplying all queued changes.")
     try:
-        orig_file = await context.bot.get_file(session["plp_file_id"])
-        orig_bytes = bytes(await orig_file.download_as_bytearray())
+        orig_bytes = await load_plp_bytes(context, session)
 
         photo_map = {}
         for entry_name, fid in session.get("pending_photo", {}).items():
@@ -904,7 +895,16 @@ def main():
     if os.environ.get("PORT"):
         start_health_server()
 
-    app = Application.builder().token(token).post_init(post_init).build()
+    app = (
+        Application.builder()
+        .token(token)
+        .connect_timeout(30)
+        .read_timeout(120)
+        .write_timeout(120)
+        .pool_timeout(30)
+        .post_init(post_init)
+        .build()
+    )
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
     app.add_handler(CommandHandler("menu", cmd_menu))
