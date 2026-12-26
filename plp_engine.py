@@ -1218,17 +1218,44 @@ def _find_embedded_font_bytes(font_val: str | None, files: dict[str, bytes]) -> 
     return None
 
 
+_AR_RESHAPER = arabic_reshaper.ArabicReshaper({"delete_harakat": False, "support_ligatures": True})
+
+
 def _font_renders_text(font, sample_text: str) -> bool:
     if not sample_text:
         return True
-    sample = "".join(ch for ch in sample_text if not ch.isspace())[:6]
+    sample = "".join(ch for ch in sample_text if not ch.isspace())[:5]
     if not sample:
         return True
     try:
-        bb = font.getbbox(sample)
-        return bool(bb and (bb[2] - bb[0]) > 0 and (bb[3] - bb[1]) > 0)
+        notdef_mask = bytes(font.getmask("\uffff"))
+        for ch in sample:
+            bb = font.getbbox(ch)
+            if not bb or (bb[2] - bb[0]) <= 0 or (bb[3] - bb[1]) <= 0:
+                return False
+            ch_mask = bytes(font.getmask(ch))
+            if not ch_mask or (notdef_mask and ch_mask == notdef_mask):
+                return False
+        return True
     except Exception:
         return True
+
+
+def _find_plp_script_font(files: dict[str, bytes] | None, size: int, sample_text: str):
+    if not files or not sample_text:
+        return None
+    for data in files.values():
+        if len(data) < 20000:
+            continue
+        if data[:4] not in (b"\x00\x01\x00\x00", b"OTTO", b"true"):
+            continue
+        try:
+            cand = ImageFont.truetype(io.BytesIO(data), size=size)
+            if _font_renders_text(cand, sample_text):
+                return cand
+        except Exception:
+            continue
+    return None
 
 
 def _load_pil_font(
@@ -1238,6 +1265,7 @@ def _load_pil_font(
     custom_bytes: bytes | None = None,
     bold: bool = False,
     sample_text: str = "",
+    files: dict[str, bytes] | None = None,
 ):
     size = max(12, int(round(size or 36)))
     if custom_bytes:
@@ -1248,21 +1276,30 @@ def _load_pil_font(
         except Exception:
             pass
 
-    if is_arabic:
-        font_id = "cairo_bold"
-        if custom_bytes is not None:
-            size = max(12, int(round(size * 0.78)))
-    elif is_bengali:
-        font_id = "noto_bn_bold"
-    else:
-        font_id = "roboto_bold"
+    # If the embedded font lacks glyphs for this script, try another embedded font from the same .plp first
+    if is_arabic and files:
+        local_ar = _find_plp_script_font(files, size, sample_text)
+        if local_ar is not None:
+            return local_ar
 
-    fmeta = get_font_by_id(font_id)
-    if fmeta:
-        try:
-            return ImageFont.truetype(io.BytesIO(fetch_font_bytes(fmeta)), size=size)
-        except Exception:
-            pass
+    if is_arabic:
+        font_ids = ("almarai_bold", "tajawal_bold", "amiri_bold")
+        if custom_bytes is not None:
+            size = max(12, int(round(size * 0.82)))
+    elif is_bengali:
+        font_ids = ("hind_siliguri_bold",)
+    else:
+        font_ids = ("poppins_bold", "lato_bold")
+
+    for fid in font_ids:
+        fmeta = get_font_by_id(fid)
+        if fmeta:
+            try:
+                cand = ImageFont.truetype(io.BytesIO(fetch_font_bytes(fmeta)), size=size)
+                if _font_renders_text(cand, sample_text):
+                    return cand
+            except Exception:
+                continue
 
     fallbacks = (
         "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf" if is_arabic else "",
@@ -1392,7 +1429,7 @@ def _shape_text_line(line: str, is_arabic: bool) -> str:
         return ""
     if is_arabic:
         try:
-            return get_display(arabic_reshaper.reshape(line))
+            return get_display(_AR_RESHAPER.reshape(line))
         except Exception:
             return line
     return line
@@ -1488,10 +1525,11 @@ def _draw_text_layer(
     layer_scale = max(0.25, float(layer.get("scale_y", 1.0) or 1.0))
     font_px = max(12, int(round(raw_size * layer_scale * scale_y_canvas)))
 
-    font = _load_pil_font(is_ar, is_bn, font_px, custom_font_bytes, bold=bool(layer.get("bold")), sample_text=txt)
-
     lines = txt.splitlines() or [txt]
     shaped_lines = [_shape_text_line(ln, is_ar) for ln in lines]
+    sample_for_font = shaped_lines[0] if shaped_lines else txt
+
+    font = _load_pil_font(is_ar, is_bn, font_px, custom_font_bytes, bold=bool(layer.get("bold")), sample_text=sample_for_font, files=files)
 
     tmp_draw = ImageDraw.Draw(canvas)
 
@@ -1510,7 +1548,7 @@ def _draw_text_layer(
         if cur_max_w > target_max_w:
             ratio = max(0.62, target_max_w / cur_max_w)
             font_px = max(12, int(round(font_px * ratio)))
-            font = _load_pil_font(is_ar, is_bn, font_px, custom_font_bytes, bold=bool(layer.get("bold")), sample_text=txt)
+            font = _load_pil_font(is_ar, is_bn, font_px, custom_font_bytes, bold=bool(layer.get("bold")), sample_text=sample_for_font, files=files)
 
     if layer.get("x") is not None:
         x = _map_coord(layer["x"], ref_w, out_w, eff_mode)
