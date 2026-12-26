@@ -426,6 +426,7 @@ def _build_text_layer_entry(idx: int, path: list, parent_obj: dict, parent_path:
     color_raw = _find_color_field(parent_obj)
     bold = False
     italic = False
+    underline = False
     all_caps = False
     visible = True
 
@@ -435,6 +436,8 @@ def _build_text_layer_entry(idx: int, path: list, parent_obj: dict, parent_path:
         ti = parent_obj.get("textItalic")
         bold = (isinstance(tb, dict) and len(tb) > 0) or bool(_read_bool(parent_obj, ("bold", "isBold", "mBold"), default=False)) or ("bold" in style_str)
         italic = (isinstance(ti, dict) and len(ti) > 0) or bool(_read_bool(parent_obj, ("italic", "isItalic", "mItalic"), default=False)) or ("italic" in style_str)
+        tu = parent_obj.get("textUnder")
+        underline = (isinstance(tu, dict) and len(tu) > 0) or bool(_read_bool(parent_obj, ("underline", "isUnderline"), default=False))
         all_caps = bool(_read_bool(parent_obj, ("allCaps", "uppercase", "isAllCaps"), default=False))
         vis = _read_bool(parent_obj, ("visible", "isVisible", "enabled"), default=True)
         hid = _read_bool(parent_obj, ("objectHidden", "hidden", "isHidden"), default=False)
@@ -482,6 +485,7 @@ def _build_text_layer_entry(idx: int, path: list, parent_obj: dict, parent_path:
         "opacity": opacity,
         "bold": bold,
         "italic": italic,
+        "underline": underline,
         "all_caps": all_caps,
         "visible": visible,
         "line_spacing": _read_num(parent_obj, LINE_SPACING_KEYS),
@@ -1460,11 +1464,8 @@ def _load_pil_font(
         except Exception:
             pass
 
-    # If the embedded font lacks glyphs for this script, try another embedded font from the same .plp first
-    if is_arabic and files:
-        local_ar = _find_plp_script_font(files, size, sample_text)
-        if local_ar is not None:
-            return local_ar
+    # Only use the exact font assigned to this layer (never steal an unrelated layer's font from /res/)
+    # If the layer's own embedded font lacks glyphs for this script, fall back cleanly to the matched script font below.
 
     hint_low = (font_hint or "").lower()
     want_bold = bold or any(k in hint_low for k in ("bold", "black", "heavy", "semibold", "medium", "extrabold"))
@@ -1534,12 +1535,24 @@ def _apply_plab_crop(im: Image.Image, crop_info: dict | None) -> Image.Image:
     if abs(rot) > 0.1:
         im = im.rotate(-rot, resample=Image.Resampling.BICUBIC, expand=True)
 
+    if crop_info.get("mHbGHc"):
+        im = ImageOps.mirror(im)
+    if crop_info.get("n7gV4v"):
+        im = ImageOps.flip(im)
+
     if crop_info.get("cropInfCirc"):
         cw, ch = im.size
         mask = Image.new("L", (cw, ch), 0)
         ImageDraw.Draw(mask).ellipse([(0, 0), (cw, ch)], fill=255)
         im = im.convert("RGBA")
-        im.putalpha(mask)
+        # Intersect with existing alpha instead of discarding transparency
+        orig_a = im.getchannel("A")
+        try:
+            import numpy as np
+            comb = np.minimum(np.array(orig_a), np.array(mask))
+            im.putalpha(Image.fromarray(comb, mode="L"))
+        except Exception:
+            im.putalpha(mask)
     return im
 
 
@@ -1733,8 +1746,70 @@ def _shape_text_line(line: str, is_arabic: bool) -> str:
     return line
 
 
+def _apply_shape_color_overlay(im: Image.Image, overlay_color_val) -> Image.Image:
+    """Apply PixelLab shapeColorOverlayEnabled preserving original alpha transparency."""
+    r, g, b, oa = _android_int_to_rgba(overlay_color_val, default=(0, 0, 0, 255))
+    im = im.convert("RGBA")
+    orig_a = im.getchannel("A")
+    solid = Image.new("RGBA", im.size, (r, g, b, 255))
+    solid.putalpha(orig_a)
+    if oa < 255:
+        alpha_factor = oa / 255.0
+        return Image.blend(im, solid, alpha_factor)
+    return solid
+
+
+def _apply_shape_stroke(im: Image.Image, stroke_px: int, stroke_rgba: tuple[int, int, int, int]) -> tuple[Image.Image, int]:
+    """Add crisp alpha-contour stroke around a shape/image layer."""
+    if stroke_px <= 0:
+        return im, 0
+    pad = stroke_px + 2
+    nw, nh = im.width + pad * 2, im.height + pad * 2
+    padded = Image.new("RGBA", (nw, nh), (0, 0, 0, 0))
+    padded.paste(im, (pad, pad))
+    alpha = padded.getchannel("A")
+    # Dilate alpha mask cleanly using MaxFilter
+    ksize = max(3, (stroke_px * 2) | 1)
+    dilated = alpha.filter(ImageFilter.MaxFilter(size=min(ksize, 31)))
+    stroke_layer = Image.new("RGBA", (nw, nh), (stroke_rgba[0], stroke_rgba[1], stroke_rgba[2], 255))
+    if stroke_rgba[3] < 255:
+        scale_a = stroke_rgba[3] / 255.0
+        dilated = dilated.point(lambda p: int(round(p * scale_a)))
+    stroke_layer.putalpha(dilated)
+    stroke_layer.alpha_composite(padded, (0, 0))
+    return stroke_layer, pad
+
+
+def _apply_shape_shadow(
+    im: Image.Image,
+    radius: float,
+    dx: float,
+    dy: float,
+    shadow_rgba: tuple[int, int, int, int],
+) -> tuple[Image.Image, int, int]:
+    """Add Gaussian drop shadow behind a shape/image layer."""
+    blur_r = max(1.0, float(radius))
+    pad_x = int(math.ceil(blur_r * 2.5 + abs(dx))) + 4
+    pad_y = int(math.ceil(blur_r * 2.5 + abs(dy))) + 4
+    nw, nh = im.width + pad_x * 2, im.height + pad_y * 2
+    out = Image.new("RGBA", (nw, nh), (0, 0, 0, 0))
+
+    sh_mask = Image.new("L", (nw, nh), 0)
+    sh_mask.paste(im.getchannel("A"), (int(round(pad_x + dx)), int(round(pad_y + dy))))
+    sh_mask = sh_mask.filter(ImageFilter.GaussianBlur(radius=blur_r))
+    if shadow_rgba[3] < 255:
+        scale_a = shadow_rgba[3] / 255.0
+        sh_mask = sh_mask.point(lambda p: int(round(p * scale_a)))
+
+    sh_layer = Image.new("RGBA", (nw, nh), (shadow_rgba[0], shadow_rgba[1], shadow_rgba[2], 255))
+    sh_layer.putalpha(sh_mask)
+    out.alpha_composite(sh_layer, (0, 0))
+    out.alpha_composite(im, (pad_x, pad_y))
+    return out, pad_x, pad_y
+
+
 def _draw_plab_shape(canvas: Image.Image, obj: dict, files: dict[str, bytes], fallback_cw: float = 0.0, fallback_ch: float = 0.0):
-    """Render a native PixelLab shape/image layer onto the canvas in exact coordinates."""
+    """Render a native PixelLab shape/image layer with crop, flip, remove-color, color-overlay, stroke, shadow, opacity, and rotation."""
     if bool(obj.get("objectHidden", False)):
         return
     src = obj.get("shapeImageSrc")
@@ -1755,6 +1830,13 @@ def _draw_plab_shape(canvas: Image.Image, obj: dict, files: dict[str, bytes], fa
         ct = obj.get("shapeRemoveColorCT")
         if isinstance(ct, list) and len(ct) >= 2:
             fg = _apply_remove_color(fg, ct[0], float(ct[1]))
+        rm_blur = float(_read_num(obj, ("shapeRemoveColorBlur",)) or 0.0)
+        if rm_blur > 0.2:
+            a_ch = fg.getchannel("A").filter(ImageFilter.GaussianBlur(radius=min(6.0, rm_blur * 0.5)))
+            fg.putalpha(a_ch)
+
+    if bool(obj.get("shapeColorOverlayEnabled", False)):
+        fg = _apply_shape_color_overlay(fg, obj.get("shapeColorOverlayColor"))
 
     raw_cw = _read_num(obj, ("shapeOldContainerWidth",))
     raw_ch = _read_num(obj, ("shapeOldContainerHeight",))
@@ -1762,6 +1844,7 @@ def _draw_plab_shape(canvas: Image.Image, obj: dict, files: dict[str, bytes], fa
     ch = float(raw_ch if (raw_ch and raw_ch > 0) else (fallback_ch if fallback_ch > 0 else canvas.height))
     sx = canvas.width / max(1.0, cw)
     sy = canvas.height / max(1.0, ch)
+    avg_s = (sx + sy) * 0.5
 
     sw = _read_num(obj, ("shapeWidth",))
     sh = _read_num(obj, ("shapeHeight",))
@@ -1770,19 +1853,47 @@ def _draw_plab_shape(canvas: Image.Image, obj: dict, files: dict[str, bytes], fa
         th = max(2, int(round(sh * sy)))
         fg = fg.resize((tw, th), resample=Image.Resampling.LANCZOS)
 
+    pad_x_total = 0
+    pad_y_total = 0
+
+    if bool(obj.get("shapeStrokeEnabled", False)):
+        st_w = float(_read_num(obj, ("shapeStrokeWidth",)) or 2.0)
+        st_px = max(1, int(round(st_w * avg_s * 0.5)))
+        st_col = _android_int_to_rgba(obj.get("shapeStrokeColor"), default=(255, 255, 255, 255))
+        fg, st_pad = _apply_shape_stroke(fg, st_px, st_col)
+        pad_x_total += st_pad
+        pad_y_total += st_pad
+
     op = _normalize_opacity(_read_num(obj, ("shapeOpacity",)))
-    if op < 0.99:
+    include_shadow_op = bool(obj.get("shapeOpacityShadowInclude", False))
+
+    if op < 0.99 and not include_shadow_op:
+        alpha = fg.getchannel("A").point(lambda p: int(round(p * op)))
+        fg.putalpha(alpha)
+
+    if bool(obj.get("shapeShadowEnabled", False)):
+        sh_r = float(_read_num(obj, ("shapeShadowRadius",)) or 6.0) * avg_s * 0.35
+        sh_dx = float(_read_num(obj, ("shapeShadowDx",)) or 0.0) * sx
+        sh_dy = float(_read_num(obj, ("shapeShadowDy",)) or 0.0) * sy
+        sh_col = _android_int_to_rgba(obj.get("shapeShadowColor"), default=(0, 0, 0, 180))
+        fg, sx_pad, sy_pad = _apply_shape_shadow(fg, sh_r, sh_dx, sh_dy, sh_col)
+        pad_x_total += sx_pad
+        pad_y_total += sy_pad
+
+    if op < 0.99 and include_shadow_op:
         alpha = fg.getchannel("A").point(lambda p: int(round(p * op)))
         fg.putalpha(alpha)
 
     rot = float(_read_num(obj, ("shapeRotation",)) or 0.0)
     if abs(rot) > 0.1:
+        ow_pre, oh_pre = fg.size
         fg = fg.rotate(-rot, resample=Image.Resampling.BICUBIC, expand=True)
+        pad_x_total += int(round((fg.width - ow_pre) * 0.5))
+        pad_y_total += int(round((fg.height - oh_pre) * 0.5))
 
-    x = float(_read_num(obj, ("shapeX",)) or 0.0) * sx
-    y = float(_read_num(obj, ("shapeY",)) or 0.0) * sy
+    x = float(_read_num(obj, ("shapeX",)) or 0.0) * sx - pad_x_total
+    y = float(_read_num(obj, ("shapeY",)) or 0.0) * sy - pad_y_total
     _safe_alpha_composite(canvas, fg, int(round(x)), int(round(y)))
-
 
 def _draw_text_layer(
     canvas: Image.Image,
@@ -1857,8 +1968,9 @@ def _draw_text_layer(
             lines = wrapped_raw
             shaped_lines = [_shape_text_line(ln, is_ar) for ln in lines]
 
-    target_max_w = explicit_max_w
-    if not target_max_w and orig_layer and orig_layer.get("orig_text") and orig_layer["orig_text"].strip() != layer["text"].strip():
+    was_edited = bool(orig_layer and orig_layer.get("orig_text") and orig_layer["orig_text"].strip() != layer["text"].strip())
+    target_max_w = explicit_max_w if was_edited else None
+    if was_edited and not target_max_w:
         orig_lines = orig_layer["orig_text"].splitlines() or [orig_layer["orig_text"]]
         orig_w = max(tmp_draw.textlength(_shape_text_line(ol, is_ar), font=font) for ol in orig_lines)
         if orig_w > 40:
@@ -1976,6 +2088,10 @@ def _draw_text_layer(
             stroke_width=stroke_w,
             stroke_fill=stroke_fill,
         )
+        if layer.get("underline"):
+            ul_y = int(round(y_draw + lh + max(2, font_px * 0.06)))
+            ul_th = max(2, int(round(font_px * 0.06)))
+            ldraw.line([(lx + bx0, ul_y), (lx + bx0 + lw, ul_y)], fill=fill_rgba, width=ul_th)
         cy += lh + line_gap
 
     rotation = float(layer.get("rotation") or 0.0)
