@@ -9,7 +9,9 @@ import zipfile
 
 import arabic_reshaper
 from bidi.algorithm import get_display
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps, features as pil_features
+
+HAS_RAQM = bool(pil_features.check('raqm'))
 
 from fonts import fetch_font_bytes, get_font_by_id
 
@@ -1084,6 +1086,10 @@ def detect_main_photo(preset_json, photos: list[dict], files: dict[str, bytes], 
 
             sw = float(_read_num(obj, ("shapeWidth",)) or 0.0)
             sh = float(_read_num(obj, ("shapeHeight",)) or 0.0)
+            cw_obj = float(_read_num(obj, ("shapeOldContainerWidth",)) or 0.0)
+            ch_obj = float(_read_num(obj, ("shapeOldContainerHeight",)) or 0.0)
+            if cw_obj > 0 and ch_obj > 0 and (sw * sh) >= (cw_obj * ch_obj * 0.60):
+                continue
             op = _normalize_opacity(_read_num(obj, ("shapeOpacity",)))
             pinfo = photo_by_entry[entry]
             px_area = (pinfo.get("width") or 0) * (pinfo.get("height") or 0)
@@ -1477,9 +1483,11 @@ def _load_pil_font(
         font_ids = ("hind_siliguri_bold", "hind_siliguri_regular") if want_bold else ("hind_siliguri_regular", "hind_siliguri_bold")
     else:
         if want_bold:
-            font_ids = ("lato_bold", "poppins_bold") if "lato" in hint_low or "roboto" in hint_low else ("poppins_bold", "lato_bold")
+            font_ids = ("lato_bold", "poppins_bold")
         else:
             font_ids = ("lato_regular", "poppins_regular", "lato_bold")
+        if custom_bytes is None and font_hint:
+            size = max(12, int(round(size * 0.90)))
 
     for fid in font_ids:
         fmeta = get_font_by_id(fid)
@@ -1538,17 +1546,64 @@ def _apply_plab_crop(im: Image.Image, crop_info: dict | None) -> Image.Image:
 def _apply_remove_color(im: Image.Image, target_color_val, tolerance: float) -> Image.Image:
     """Fast Pillow color-key removal matching PixelLab's shapeRemoveColorEnabled."""
     tr, tg, tb, _ = _android_int_to_rgba(target_color_val, default=(255, 255, 255, 255))
-    tol = max(1, int(round(float(tolerance or 10) * 2.2)))
+    tol = max(4.0, min(55.0, float(tolerance or 10) * 0.42))
     im = im.convert("RGBA")
     try:
         import numpy as np
-        arr = np.array(im, dtype=np.int16)
-        dist = np.abs(arr[:, :, 0] - tr) + np.abs(arr[:, :, 1] - tg) + np.abs(arr[:, :, 2] - tb)
+        arr = np.array(im, dtype=np.float32)
+        dist = np.sqrt((arr[:, :, 0] - tr) ** 2 + (arr[:, :, 1] - tg) ** 2 + (arr[:, :, 2] - tb) ** 2)
         mask = dist <= tol
         arr[mask, 3] = 0
         return Image.fromarray(arr.astype(np.uint8), mode="RGBA")
     except Exception:
         return im
+
+
+def _fit_dim_preserving_aspect(w: float, h: float, max_dim: int = MAX_RENDER_DIM) -> tuple[int, int]:
+    """Scale (w, h) proportionally so neither side exceeds max_dim (NEVER distort aspect ratio!)."""
+    w = max(1.0, float(w))
+    h = max(1.0, float(h))
+    long_side = max(w, h)
+    if long_side > max_dim:
+        s = max_dim / long_side
+        w *= s
+        h *= s
+    return (max(100, int(round(w))), max(100, int(round(h))))
+
+
+def _render_plab_gradient(cw: int, ch: int, grad_str: str | None, fallback_rgba: tuple[int, int, int, int]) -> Image.Image:
+    """Render PixelLab bgGradientV2 (e.g. 'v2;3;0/50/100/50;-6381922/-14575885;0.0/1.0') cleanly."""
+    if not grad_str or not isinstance(grad_str, str):
+        return Image.new("RGBA", (cw, ch), fallback_rgba)
+    try:
+        parts = grad_str.split(";")
+        if len(parts) < 5:
+            return Image.new("RGBA", (cw, ch), fallback_rgba)
+        coords = [float(x) for x in parts[2].split("/")]
+        colors = [_android_int_to_rgba(int(c)) for c in parts[3].split("/")]
+        stops = [float(p) for p in parts[4].split("/")]
+        if len(coords) < 4 or len(colors) < 2 or len(stops) != len(colors):
+            return Image.new("RGBA", (cw, ch), fallback_rgba)
+        import numpy as np
+        # Compute at a fast intermediate resolution then upscale smoothly
+        gw, gh = min(cw, 512), min(ch, 512)
+        xs = np.linspace(0.0, 100.0, gw, dtype=np.float32)[None, :]
+        ys = np.linspace(0.0, 100.0, gh, dtype=np.float32)[:, None]
+        x1, y1, x2, y2 = coords[0], coords[1], coords[2], coords[3]
+        dx, dy = (x2 - x1), (y2 - y1)
+        denom = dx * dx + dy * dy
+        if denom < 1e-6:
+            t = np.zeros((gh, gw), dtype=np.float32)
+        else:
+            t = np.clip(((xs - x1) * dx + (ys - y1) * dy) / denom, 0.0, 1.0)
+        stops_arr = np.array(stops, dtype=np.float32)
+        out = np.zeros((gh, gw, 4), dtype=np.uint8)
+        for ch_i in range(4):
+            cvals = np.array([c[ch_i] for c in colors], dtype=np.float32)
+            out[:, :, ch_i] = np.clip(np.interp(t, stops_arr, cvals), 0, 255).astype(np.uint8)
+        return Image.fromarray(out, mode="RGBA").resize((cw, ch), resample=Image.Resampling.BILINEAR)
+    except Exception:
+        return Image.new("RGBA", (cw, ch), fallback_rgba)
 
 
 def _safe_alpha_composite(canvas: Image.Image, overlay: Image.Image, x: int, y: int) -> None:
@@ -1583,9 +1638,9 @@ def _select_background_canvas(parsed: dict) -> tuple[Image.Image, str | None, fl
     chosen_entry = None
 
     # For native PixelLab data.plab, respect bgType strictly:
-    # bgType 4 = Gallery photo background; 0 = Solid color; 1 = Gradient; 2 = Transparent
+    # bgType 0/1 = Solid color (bgColor); 2 = Gradient (bgGradientV2); 3 = Transparent; 4 = Gallery photo
     use_bg_photo = bool(bg_entry and detect_image_mime(files[bg_entry], bg_entry))
-    if is_plab and bg_type is not None and bg_type in (0, 1, 2):
+    if is_plab and bg_type is not None and bg_type in (0, 1, 2, 3):
         use_bg_photo = False
 
     if use_bg_photo:
@@ -1600,20 +1655,21 @@ def _select_background_canvas(parsed: dict) -> tuple[Image.Image, str | None, fl
                 img_aspect = canvas.width / max(1.0, float(canvas.height))
                 meta_aspect = meta_w / max(1.0, meta_h)
                 if (not canvas_meta.get("bg_photo_forced_dim", True)) or abs(img_aspect - meta_aspect) / max(0.01, meta_aspect) > 0.04:
-                    target_w = max(100, min(MAX_RENDER_DIM, int(round(meta_w))))
-                    target_h = max(100, min(MAX_RENDER_DIM, int(round(meta_h))))
+                    target_w, target_h = _fit_dim_preserving_aspect(meta_w, meta_h, MAX_RENDER_DIM)
                     canvas = ImageOps.fit(canvas, (target_w, target_h), method=Image.Resampling.LANCZOS)
             chosen_entry = bg_entry
         except Exception:
             canvas = None
 
-    # Native data.plab with solid/gradient/transparent background: build exact bgWidth x bgHeight canvas
+    # Native data.plab with solid/gradient/transparent background: build exact aspect-preserving canvas
     # (NEVER hijack a foreground shape* image as the background canvas!)
     if canvas is None and is_plab and meta_w >= 50 and meta_h >= 50:
-        cw = max(100, min(MAX_RENDER_DIM, int(round(meta_w))))
-        ch = max(100, min(MAX_RENDER_DIM, int(round(meta_h))))
-        if bg_type == 2:
+        cw, ch = _fit_dim_preserving_aspect(meta_w, meta_h, MAX_RENDER_DIM)
+        if bg_type == 3:
             canvas = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+        elif bg_type == 2:
+            bg_rgba = _android_int_to_rgba(canvas_meta.get("bg_color"), default=(255, 255, 255, 255))
+            canvas = _render_plab_gradient(cw, ch, canvas_meta.get("bg_gradient"), bg_rgba)
         else:
             bg_rgba = _android_int_to_rgba(canvas_meta.get("bg_color"), default=(255, 255, 255, 255))
             canvas = Image.new("RGBA", (cw, ch), bg_rgba)
@@ -1634,8 +1690,7 @@ def _select_background_canvas(parsed: dict) -> tuple[Image.Image, str | None, fl
                 continue
 
     if canvas is None and meta_w >= 50 and meta_h >= 50:
-        cw = max(100, min(MAX_RENDER_DIM, int(round(meta_w))))
-        ch = max(100, min(MAX_RENDER_DIM, int(round(meta_h))))
+        cw, ch = _fit_dim_preserving_aspect(meta_w, meta_h, MAX_RENDER_DIM)
         bg_rgba = _android_int_to_rgba(canvas_meta.get("bg_color"), default=(255, 255, 255, 255))
         canvas = Image.new("RGBA", (cw, ch), bg_rgba)
 
@@ -1669,6 +1724,8 @@ def _shape_text_line(line: str, is_arabic: bool) -> str:
     if not line:
         return ""
     if is_arabic:
+        if HAS_RAQM:
+            return line
         try:
             return get_display(_AR_RESHAPER.reshape(line))
         except Exception:
@@ -1961,8 +2018,7 @@ def render_plp_to_png_info(
     upscale = 1.0
     if target_long > 0 and cur_long < target_long:
         upscale = min(3.5, target_long / float(cur_long))
-    out_w = min(MAX_RENDER_DIM, int(round(base_canvas.width * upscale)))
-    out_h = min(MAX_RENDER_DIM, int(round(base_canvas.height * upscale)))
+    out_w, out_h = _fit_dim_preserving_aspect(base_canvas.width * upscale, base_canvas.height * upscale, MAX_RENDER_DIM)
 
     if (out_w, out_h) != base_canvas.size:
         canvas = base_canvas.resize((out_w, out_h), resample=Image.Resampling.LANCZOS)
