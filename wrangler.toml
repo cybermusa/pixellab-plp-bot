@@ -12,5 +12,5 @@ id = "1efb5f662ed445be89835de5cdf96e21"
 [vars]
 # Optional: protect your webhook endpoint with a random secret token
 # Set TELEGRAM_BOT_TOKEN as a secret via: npx wrangler secret put TELEGRAM_BOT_TOKEN
-WEBHOOK_SECRET = "plpbot2026xyz"
+# Set WEBHOOK_SECRET the same way (never commit it): npx wrangler secret put WEBHOOK_SECRET
 SESSION_TTL_SECONDS = "86400"
