@@ -9,7 +9,7 @@ import zipfile
 
 import arabic_reshaper
 from bidi.algorithm import get_display
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from fonts import fetch_font_bytes, get_font_by_id
 
@@ -1028,6 +1028,82 @@ def detect_core_fields(layers: list[dict], canvas_meta: dict | None = None) -> d
     return result
 
 
+
+def detect_main_photo(preset_json, photos: list[dict], files: dict[str, bytes], canvas_meta: dict | None = None) -> dict | None:
+    """Auto-detect the primary portrait/subject photo layer (excluding background and preview thumbnails)."""
+    if not photos:
+        return None
+
+    bg_entry = _match_zip_entry((canvas_meta or {}).get("bg_image") or "", files)
+
+    if _is_pixellab_plab(preset_json):
+        bundle = preset_json["objectsBundle"]
+        order = preset_json.get("objectsIds") if isinstance(preset_json.get("objectsIds"), list) else list(bundle.keys())
+        order_pos = {k: idx for idx, k in enumerate(order)}
+        photo_by_entry = {p["entry_name"]: p for p in photos}
+
+        cands = []
+        for key, obj in bundle.items():
+            if not isinstance(obj, dict) or bool(obj.get("objectHidden", False)):
+                continue
+            src = obj.get("shapeImageSrc")
+            if not isinstance(src, dict) or not src.get("imgSrcPath"):
+                continue
+            entry = _match_zip_entry(src["imgSrcPath"], files)
+            if not entry or entry == bg_entry or entry not in photo_by_entry:
+                continue
+
+            sw = float(_read_num(obj, ("shapeWidth",)) or 0.0)
+            sh = float(_read_num(obj, ("shapeHeight",)) or 0.0)
+            op = _normalize_opacity(_read_num(obj, ("shapeOpacity",)))
+            pinfo = photo_by_entry[entry]
+            px_area = (pinfo.get("width") or 0) * (pinfo.get("height") or 0)
+            box_area = sw * sh
+            aspect = (sw / sh) if (sw > 0 and sh > 0) else ((pinfo["width"] / pinfo["height"]) if pinfo.get("height") else 1.0)
+
+            score = 0.0
+            # Strongly prefer portrait / square subject boxes over wide banners/signatures
+            if 0.55 <= aspect <= 1.15:
+                score += 120.0
+            elif 0.45 <= aspect <= 1.35:
+                score += 60.0
+            # Prefer full opacity (watermarks/logos often have <95% opacity)
+            if op >= 0.95:
+                score += 50.0
+            # Larger rendered box area and higher source pixel resolution
+            score += min(100.0, box_area / 400.0)
+            score += min(80.0, px_area / 20000.0)
+            # Foreground z-order tie-breaker
+            score += order_pos.get(key, 0) * 0.5
+
+            cands.append((score, {
+                "entry_name": entry,
+                "obj_key": key,
+                "index": pinfo["index"],
+                "box_w": sw,
+                "box_h": sh,
+                "orig_w": pinfo.get("width", 0),
+                "orig_h": pinfo.get("height", 0),
+            }))
+
+        if cands:
+            cands.sort(key=lambda pair: pair[0], reverse=True)
+            return cands[0][1]
+
+    # Generic fallback: pick first non-background non-preview photo
+    non_bg = [p for p in photos if p["entry_name"] != bg_entry and not p.get("is_preview")]
+    chosen = non_bg[0] if non_bg else photos[0]
+    return {
+        "entry_name": chosen["entry_name"],
+        "obj_key": None,
+        "index": chosen["index"],
+        "box_w": float(chosen.get("width") or 0),
+        "box_h": float(chosen.get("height") or 0),
+        "orig_w": chosen.get("width", 0),
+        "orig_h": chosen.get("height", 0),
+    }
+
+
 def parse_plp_bytes(plp_bytes: bytes) -> dict:
     with zipfile.ZipFile(io.BytesIO(plp_bytes), "r") as zf:
         files = {name: zf.read(name) for name in zf.namelist() if not name.endswith("/")}
@@ -1082,7 +1158,10 @@ def parse_plp_bytes(plp_bytes: bytes) -> dict:
         "layers": layers,
         "photos": effective_photos,
         "all_photos": photos + preview_photos,
-        "auto_detected": detect_core_fields(layers, canvas_meta),
+        "auto_detected": {
+            **detect_core_fields(layers, canvas_meta),
+            "main_photo": detect_main_photo(preset_json, effective_photos, files, canvas_meta),
+        },
         "files": files,
     }
 
@@ -1115,25 +1194,80 @@ def _sync_plab_text_intervals(parent_obj: dict, new_text: str):
                 iv["textsIntervalsEnd"] = new_len
 
 
-def _convert_replacement_image(img_bytes: bytes, target_entry: str, orig_bytes: bytes) -> bytes:
-    """Keep replacement image at full resolution while matching target image format cleanly."""
-    target_info = detect_image_mime(orig_bytes, target_entry)
-    src_info = detect_image_mime(img_bytes, "")
-    if not target_info or not src_info or target_info[0] == src_info[0]:
-        return img_bytes
+def _find_shape_box_for_entry(preset_json, entry_name: str, files: dict[str, bytes]) -> tuple[dict | None, float, float]:
+    """Return (shape_obj, box_w, box_h) for an embedded image entry in data.plab."""
+    if not _is_pixellab_plab(preset_json):
+        return (None, 0.0, 0.0)
+    bundle = preset_json.get("objectsBundle") or {}
+    for obj in bundle.values():
+        if not isinstance(obj, dict):
+            continue
+        src = obj.get("shapeImageSrc")
+        if isinstance(src, dict) and src.get("imgSrcPath"):
+            matched = _match_zip_entry(src["imgSrcPath"], files)
+            if matched == entry_name:
+                sw = float(_read_num(obj, ("shapeWidth",)) or 0.0)
+                sh = float(_read_num(obj, ("shapeHeight",)) or 0.0)
+                return (obj, sw, sh)
+    return (None, 0.0, 0.0)
 
+
+def _convert_replacement_image(
+    img_bytes: bytes,
+    target_entry: str,
+    orig_bytes: bytes,
+    box_w: float = 0.0,
+    box_h: float = 0.0,
+) -> bytes:
+    """Cover-fill (aspect-crop) replacement photo cleanly into exact 4-corner box at high resolution."""
+    target_info = detect_image_mime(orig_bytes, target_entry)
     try:
         im = Image.open(io.BytesIO(img_bytes))
-        out = io.BytesIO()
-        ext = target_info[0]
-        if ext == "png":
-            im.convert("RGBA").save(out, format="PNG", compress_level=6)
-        elif ext == "jpg":
-            im.convert("RGB").save(out, format="JPEG", quality=98, subsampling=0)
-        elif ext == "webp":
-            im.convert("RGBA").save(out, format="WEBP", quality=98, lossless=True)
+        im = ImageOps.exif_transpose(im)
+        orig_w, orig_h = 0, 0
+        try:
+            with Image.open(io.BytesIO(orig_bytes)) as oim:
+                orig_w, orig_h = oim.size
+        except Exception:
+            pass
+
+        # Determine exact target aspect ratio from shape box (or original image)
+        if box_w > 0 and box_h > 0:
+            target_aspect = box_w / box_h
+        elif orig_w > 0 and orig_h > 0:
+            target_aspect = orig_w / orig_h
         else:
-            return img_bytes
+            target_aspect = im.width / max(1, im.height)
+
+        # Keep high resolution (at least original size or 1200px long edge, capped at 2400px)
+        base_long = max(orig_w, orig_h, min(max(im.width, im.height), 1800), 1200)
+        base_long = min(base_long, 2400)
+        if target_aspect >= 1.0:
+            tw = int(round(base_long))
+            th = max(16, int(round(base_long / target_aspect)))
+        else:
+            th = int(round(base_long))
+            tw = max(16, int(round(base_long * target_aspect)))
+
+        # Cover-fill (crops sides or top/bottom cleanly so all 4 corners are 100% filled with zero stretching)
+        # centering=(0.5, 0.28) keeps faces/heads framed cleanly on portraits
+        fitted = ImageOps.fit(
+            im.convert("RGBA"),
+            (tw, th),
+            method=Image.Resampling.LANCZOS,
+            centering=(0.5, 0.28),
+        )
+
+        out = io.BytesIO()
+        ext = target_info[0] if target_info else "png"
+        if ext == "png":
+            fitted.save(out, format="PNG", compress_level=1)
+        elif ext == "jpg":
+            fitted.convert("RGB").save(out, format="JPEG", quality=96, subsampling=0)
+        elif ext == "webp":
+            fitted.convert("RGB").save(out, format="WEBP", quality=96)
+        else:
+            fitted.save(out, format="PNG", compress_level=1)
         return out.getvalue()
     except Exception:
         return img_bytes
@@ -1196,7 +1330,21 @@ def repack_plp(
 
     for entry_name, img_bytes in photo_replacements.items():
         if entry_name in files:
-            files[entry_name] = _convert_replacement_image(img_bytes, entry_name, files[entry_name])
+            shape_obj, box_w, box_h = _find_shape_box_for_entry(preset_json, entry_name, files)
+            files[entry_name] = _convert_replacement_image(
+                img_bytes, entry_name, files[entry_name], box_w=box_w, box_h=box_h
+            )
+            if isinstance(shape_obj, dict):
+                # Reset old crop & color-removal so the newly cover-fitted photo fills all 4 corners cleanly
+                crop = shape_obj.get("shapeImageCropInfo")
+                if isinstance(crop, dict):
+                    crop["cropInfoPorLeft"] = 0
+                    crop["cropInfoPorTop"] = 0
+                    crop["cropInfoPorRight"] = 100000
+                    crop["cropInfoPorBottom"] = 100000
+                    crop["cropInfRot"] = 0
+                if "shapeRemoveColorEnabled" in shape_obj:
+                    shape_obj["shapeRemoveColorEnabled"] = False
 
     files[preset_name] = json.dumps(preset_json, ensure_ascii=False).encode("utf-8")
 

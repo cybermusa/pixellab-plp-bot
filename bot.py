@@ -121,13 +121,13 @@ def main_dashboard_keyboard(session: dict) -> InlineKeyboardMarkup:
         + len(session["pending_font"])
     )
     ad = session.get("auto_detected") or {}
-    has_auto = bool(ad.get("name_en") or ad.get("dob") or ad.get("name_ar"))
+    has_auto = bool(ad.get("name_en") or ad.get("dob") or ad.get("name_ar") or ad.get("main_photo"))
     res_mode = session.get("resolution_mode", "hd")
 
     rows = []
     if has_auto:
         rows.append([
-            InlineKeyboardButton("Quick Edit (Name + DOB + Arabic)", callback_data="menu:quick")
+            InlineKeyboardButton("Quick Edit (Name + DOB + Photo)", callback_data="menu:quick")
         ])
     rows.append([
         InlineKeyboardButton(f"Edit All Texts ({len(session['layers'])})", callback_data="menu:text:0"),
@@ -181,6 +181,10 @@ def dashboard_summary_html(session: dict) -> str:
             lines.append(f"- {title} (Layer #{lid + 1}): <code>{esc(current_layer_text(session, lid))}</code>")
         else:
             lines.append(f"- {title}: <i>Not mapped (tap Map Name/DOB Layers)</i>")
+    mp = ad.get("main_photo")
+    if mp:
+        status_p = " (New photo queued)" if mp["entry_name"] in session.get("pending_photo", {}) else ""
+        lines.append(f"- Main Photo: <code>Photo #{mp['index']}</code>{status_p}")
 
     lines.append("")
     lines.append("Select an action below:")
@@ -352,16 +356,46 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     doc = update.message.document
     fname = doc.file_name or ""
 
-    if session["awaiting"] and session["awaiting"]["type"] == "photo":
-        target = session["awaiting"]["target"]
-        session["pending_photo"][target] = doc.file_id
-        session["awaiting"] = None
-        await update.message.reply_html(
-            f"<b>Full-Resolution Photo Queued</b>\nTarget asset: <code>{esc(target)}</code>\n\n"
-            + dashboard_summary_html(session),
-            reply_markup=main_dashboard_keyboard(session),
-        )
-        return
+    if _is_image_doc(doc) and session["plp_file_id"]:
+        awaiting = session.get("awaiting")
+        caption = (update.message.caption or "").strip()
+        if awaiting and awaiting["type"] == "photo":
+            target = awaiting["target"]
+            session["pending_photo"][target] = doc.file_id
+            session["awaiting"] = None
+            if session.get("draft_bulk"):
+                await send_bulk_preview(update, session)
+            else:
+                await update.message.reply_html(
+                    f"<b>Full-Resolution Photo Queued (Auto-Fit 4-Corner)</b>\nTarget asset: <code>{esc(target)}</code>\n\n"
+                    + dashboard_summary_html(session),
+                    reply_markup=main_dashboard_keyboard(session),
+                )
+            return
+        if (awaiting and awaiting["type"] in ("quick", "bulk")) or _looks_like_kv(caption):
+            target = _get_main_photo_entry(session)
+            if target:
+                session["pending_photo"][target] = doc.file_id
+            if caption and _looks_like_kv(caption):
+                await process_kv_input(update, session, caption)
+                return
+            if session.get("draft_bulk"):
+                session["awaiting"] = None
+                await send_bulk_preview(update, session)
+                return
+            kb = InlineKeyboardMarkup([
+                [
+                    InlineKeyboardButton("Export HD PNG Now", callback_data="export:png"),
+                    InlineKeyboardButton("Export PLP Now", callback_data="export:plp"),
+                ],
+                [InlineKeyboardButton("Back to Control Panel", callback_data="menu:main")],
+            ])
+            await update.message.reply_html(
+                "<b>Photo Queued (Auto-Fit 4-Corner Box)</b>\n"
+                "Now send <code>Name: ...</code> and <code>DOB: ...</code> to edit text too, or tap Export below:",
+                reply_markup=kb,
+            )
+            return
 
     if not fname.lower().endswith(".plp"):
         await update.message.reply_html(
@@ -411,21 +445,75 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     touch(session)
 
-    if session["awaiting"] and session["awaiting"]["type"] == "photo":
-        target = session["awaiting"]["target"]
-        session["pending_photo"][target] = update.message.photo[-1].file_id
-        session["awaiting"] = None
+    if not session["plp_file_id"]:
         await update.message.reply_html(
-            f"<b>Photo Queued Successfully</b>\nTarget asset: <code>{esc(target)}</code>\n"
-            "<i>Tip: For maximum sharpness, send replacement images as File (Document).</i>\n\n"
+            "<b>No Active Project</b>\nUpload a <code>.plp</code> file first to open the Control Panel."
+        )
+        return
+
+    caption = (update.message.caption or "").strip()
+    awaiting = session.get("awaiting")
+    file_id = update.message.photo[-1].file_id
+
+    if awaiting and awaiting["type"] == "photo":
+        target = awaiting["target"]
+        session["pending_photo"][target] = file_id
+        session["awaiting"] = None
+        if session.get("draft_bulk"):
+            await send_bulk_preview(update, session)
+            return
+        await update.message.reply_html(
+            f"<b>Photo Queued (Auto-Fit 4-Corner)</b>\nTarget asset: <code>{esc(target)}</code>\n"
+            "<i>Tip: Send as File (Document) for maximum sharpness.</i>\n\n"
             + dashboard_summary_html(session),
             reply_markup=main_dashboard_keyboard(session),
         )
+        return
+
+    target = _get_main_photo_entry(session)
+    if target:
+        session["pending_photo"][target] = file_id
+        if caption and _looks_like_kv(caption):
+            await process_kv_input(update, session, caption)
+            return
+        if session.get("draft_bulk"):
+            session["awaiting"] = None
+            await send_bulk_preview(update, session)
+            return
+        kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("Export HD PNG Now", callback_data="export:png"),
+                InlineKeyboardButton("Export PLP Now", callback_data="export:plp"),
+            ],
+            [InlineKeyboardButton("Back to Control Panel", callback_data="menu:main")],
+        ])
+        await update.message.reply_html(
+            "<b>Main Photo Queued (Auto-Fit 4-Corner Box)</b>\n"
+            "Your photo will automatically fill the exact 4-corner photo frame cleanly.\n\n"
+            "Send <code>Name: ...</code> and <code>DOB: ...</code> now to edit text too, or tap Export below:",
+            reply_markup=kb,
+        )
     else:
         await update.message.reply_html(
-            "<b>No Photo Slot Selected</b>\nOpen <b>Replace Photos</b> from the Control Panel first, then send your replacement image.",
-            reply_markup=main_dashboard_keyboard(session) if session["plp_file_id"] else None,
+            "<b>No Embedded Photo Slot Found</b>\nThis .plp project does not contain a replaceable photo slot.",
+            reply_markup=main_dashboard_keyboard(session),
         )
+
+
+
+def _get_main_photo_entry(session: dict) -> str | None:
+    mp = (session.get("auto_detected") or {}).get("main_photo")
+    if mp and mp.get("entry_name"):
+        return mp["entry_name"]
+    if session.get("photos"):
+        return session["photos"][0]["entry_name"]
+    return None
+
+
+def _is_image_doc(doc) -> bool:
+    mime = (doc.mime_type or "").lower()
+    fname = (doc.file_name or "").lower()
+    return mime.startswith("image/") or fname.endswith((".png", ".jpg", ".jpeg", ".webp"))
 
 
 def _looks_like_kv(text: str) -> bool:
@@ -595,19 +683,24 @@ async def send_bulk_preview(update: Update, session: dict):
         )
         return
 
+    mp_entry = _get_main_photo_entry(session)
+    if mp_entry and mp_entry in session.get("pending_photo", {}):
+        lines.append("- <b>Main Photo</b>: <code>New photo queued (Auto-Fit 4-Corner)</code>")
+
     kb_rows = [
         [
             InlineKeyboardButton("Apply & Export PLP", callback_data="bulk:export_plp"),
             InlineKeyboardButton("Apply & Export HD PNG", callback_data="bulk:export_png"),
         ],
         [
-            InlineKeyboardButton("Apply (Continue Editing)", callback_data="bulk:apply"),
+            InlineKeyboardButton("Add / Change Photo", callback_data="bulk:add_photo"),
             InlineKeyboardButton("Fix Arabic Name", callback_data="bulk:edit_ar"),
         ],
         [
+            InlineKeyboardButton("Apply (Continue Editing)", callback_data="bulk:apply"),
             InlineKeyboardButton("Wrong Layer? Remap", callback_data="menu:map"),
-            InlineKeyboardButton("Cancel", callback_data="menu:main"),
         ],
+        [InlineKeyboardButton("Cancel", callback_data="menu:main")],
     ]
     await update.effective_message.reply_html("\n".join(lines), reply_markup=InlineKeyboardMarkup(kb_rows))
 
@@ -719,6 +812,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"Set {FIELD_TITLES[fk]} ({cur_txt})",
                 callback_data=f"map_pick:{fk}:0",
             )])
+        mp = ad.get("main_photo")
+        mp_lbl = f"Photo #{mp['index']}" if mp else "Not Set"
+        if session.get("photos"):
+            rows.append([InlineKeyboardButton(f"Set Main Photo Slot ({mp_lbl})", callback_data="map_photo_menu")])
         rows.append([InlineKeyboardButton("Back to Control Panel", callback_data="menu:main")])
         await query.edit_message_text(
             "<b>Map Key Fields to Exact Layers</b>\n"
@@ -789,11 +886,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "menu:quick":
         session["awaiting"] = {"type": "quick", "target": None}
         await query.edit_message_text(
-            "<b>Quick Edit Mode</b>\n\n"
-            "Send your new details in a single message:\n"
+            "<b>Quick Edit Mode (Name + DOB + Photo)</b>\n\n"
+            "<b>Option 1 (All-in-One):</b> Send your new <b>Photo</b> (or Image File) with caption:\n"
             "<pre>Name: Rahim Ahmed\nDOB: 15/08/2003</pre>\n"
-            "Arabic name will be generated automatically if an Arabic Name layer is mapped.\n"
-            "To specify Arabic manually, add a 3rd line: <code>Arabic: ...</code>",
+            "<b>Option 2 (Step by Step):</b> Send just the <b>Photo</b> or just the <b>Name/DOB text</b> first.\n\n"
+            "Your photo will automatically crop & fill the exact 4-corner photo box cleanly.\n"
+            "Arabic name is generated automatically (optional 3rd line: <code>Arabic: ...</code>).",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Back to Control Panel", callback_data="menu:main")]]),
         )
@@ -959,6 +1057,55 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         _commit_bulk_draft(session)
         await query.edit_message_text(
             "<b>Edits Queued Successfully</b>\n\n" + dashboard_summary_html(session),
+            parse_mode="HTML",
+            reply_markup=main_dashboard_keyboard(session),
+        )
+        return
+
+    if data == "bulk:add_photo":
+        target = _get_main_photo_entry(session)
+        if not target:
+            await query.message.reply_html("<b>No Photo Slot Found</b> in this .plp project.")
+            return
+        session["awaiting"] = {"type": "photo", "target": target}
+        await query.message.reply_html(
+            "<b>Send Your New Photo</b>\n"
+            "Send as Photo or Image File (Document). It will automatically fit and fill the exact 4-corner photo frame cleanly.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="menu:main")]]),
+        )
+        return
+
+    if data == "map_photo_menu":
+        rows = [
+            [InlineKeyboardButton(
+                f"Photo #{p['index']} ({p.get('width', 0)}x{p.get('height', 0)}) - {short_label(p['entry_name'], 20)}",
+                callback_data=f"map_photo_set:{idx}",
+            )]
+            for idx, p in enumerate(session["photos"][:12])
+        ]
+        rows.append([InlineKeyboardButton("Back", callback_data="menu:map")])
+        await query.edit_message_text(
+            "<b>Select the Main Photo Slot for Quick Edit:</b>",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(rows),
+        )
+        return
+
+    if data.startswith("map_photo_set:"):
+        idx = int(data.split(":")[1])
+        p = session["photos"][idx]
+        session["auto_detected"]["main_photo"] = {
+            "entry_name": p["entry_name"],
+            "obj_key": None,
+            "index": p["index"],
+            "box_w": float(p.get("width") or 0),
+            "box_h": float(p.get("height") or 0),
+            "orig_w": p.get("width", 0),
+            "orig_h": p.get("height", 0),
+        }
+        await query.edit_message_text(
+            f"<b>Main Photo</b> mapped to <b>Photo #{p['index']}</b> (<code>{esc(p['entry_name'])}</code>).\n\n"
+            + dashboard_summary_html(session),
             parse_mode="HTML",
             reply_markup=main_dashboard_keyboard(session),
         )
