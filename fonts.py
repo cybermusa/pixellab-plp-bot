@@ -52,16 +52,34 @@ def get_font_by_id(font_id: str) -> dict | None:
     return None
 
 
+_MEM_CACHE: dict[str, bytes] = {}
+_FAILED_IDS: set[str] = set()
+
+
 def fetch_font_bytes(font: dict) -> bytes:
+    fid = font["id"]
+    if fid in _MEM_CACHE:
+        return _MEM_CACHE[fid]
+    if fid in _FAILED_IDS:
+        raise RuntimeError(f"Font {fid} unavailable")
+
     os.makedirs(FONT_CACHE_DIR, exist_ok=True)
     cached_path = os.path.join(FONT_CACHE_DIR, font["file_name"])
     if os.path.exists(cached_path):
         with open(cached_path, "rb") as f:
-            return f.read()
+            data = f.read()
+        _MEM_CACHE[fid] = data
+        return data
 
-    resp = requests.get(font["url"], timeout=15)
-    resp.raise_for_status()
-    data = resp.content
+    try:
+        resp = requests.get(font["url"], timeout=6)
+        resp.raise_for_status()
+        data = resp.content
+    except Exception:
+        _FAILED_IDS.add(fid)
+        raise
+
     with open(cached_path, "wb") as f:
         f.write(data)
+    _MEM_CACHE[fid] = data
     return data

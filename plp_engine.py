@@ -1203,7 +1203,8 @@ def repack_plp(
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w") as zf:
         for name, data in files.items():
-            ctype = compress_map.get(name, zipfile.ZIP_DEFLATED)
+            # Keep JSON deflated, store binary assets directly for fast CPU repacking
+            ctype = zipfile.ZIP_DEFLATED if name == preset_name else zipfile.ZIP_STORED
             zf.writestr(name, data, compress_type=ctype)
     return out.getvalue()
 
@@ -1718,7 +1719,12 @@ def render_plp_to_png_info(
             )
 
     out = io.BytesIO()
-    canvas.save(out, format="PNG", compress_level=6, dpi=(300, 300))
+    save_img = canvas
+    if canvas.mode == "RGBA":
+        alpha_min, _ = canvas.getchannel("A").getextrema()
+        if alpha_min == 255:
+            save_img = canvas.convert("RGB")
+    save_img.save(out, format="PNG", compress_level=1, dpi=(300, 300))
     return out.getvalue(), out_w, out_h
 
 

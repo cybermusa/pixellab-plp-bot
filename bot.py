@@ -1004,7 +1004,7 @@ async def run_export(query, context: ContextTypes.DEFAULT_TYPE, session: dict, m
             if fmeta:
                 font_map[int(lid_str)] = (fmeta["file_name"], fetch_font_bytes(fmeta))
 
-        edited_plp = repack_plp(orig_bytes, session, photo_map, font_map)
+        edited_plp = await asyncio.to_thread(repack_plp, orig_bytes, session, photo_map, font_map)
         base_name = re.sub(r"\.plp$", "", session["plp_file_name"], flags=re.I)
 
         if mode == "plp":
@@ -1014,11 +1014,14 @@ async def run_export(query, context: ContextTypes.DEFAULT_TYPE, session: dict, m
                 caption="<b>Export Complete</b>\nYour lossless edited PixelLab (.plp) file is ready.",
                 parse_mode="HTML",
                 reply_markup=main_dashboard_keyboard(session),
+                write_timeout=180,
+                read_timeout=180,
+                connect_timeout=60,
             )
         else:
             res_mode = session.get("resolution_mode", "hd")
-            png_bytes, out_w, out_h = render_plp_to_png_info(
-                edited_plp, session, font_map, resolution_mode=res_mode
+            png_bytes, out_w, out_h = await asyncio.to_thread(
+                render_plp_to_png_info, edited_plp, session, font_map, res_mode
             )
             await query.message.reply_document(
                 document=png_bytes,
@@ -1030,6 +1033,9 @@ async def run_export(query, context: ContextTypes.DEFAULT_TYPE, session: dict, m
                 ),
                 parse_mode="HTML",
                 reply_markup=main_dashboard_keyboard(session),
+                write_timeout=180,
+                read_timeout=180,
+                connect_timeout=60,
             )
 
         await status.delete()
@@ -1051,10 +1057,11 @@ def main():
     app = (
         Application.builder()
         .token(token)
-        .connect_timeout(30)
-        .read_timeout(120)
-        .write_timeout(120)
-        .pool_timeout(30)
+        .connect_timeout(60)
+        .read_timeout(180)
+        .write_timeout(180)
+        .media_write_timeout(180)
+        .pool_timeout(60)
         .post_init(post_init)
         .build()
     )
