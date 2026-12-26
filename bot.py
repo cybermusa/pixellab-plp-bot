@@ -408,14 +408,24 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         tg_file = await context.bot.get_file(doc.file_id)
         plp_bytes = bytes(await tg_file.download_as_bytearray())
 
+        # Remove previous cached .plp file so old project bytes can never bleed into a new upload
+        old_sess = SESSIONS.get(chat_id)
+        if old_sess and old_sess.get("plp_cache_path") and os.path.exists(old_sess["plp_cache_path"]):
+            try:
+                os.remove(old_sess["plp_cache_path"])
+            except OSError:
+                pass
+
         os.makedirs(CACHE_DIR, exist_ok=True)
-        cache_path = os.path.join(CACHE_DIR, f"{chat_id}.plp")
+        project_id = f"{int(time.time() * 1000)}"
+        cache_path = os.path.join(CACHE_DIR, f"{chat_id}_{project_id}.plp")
         with open(cache_path, "wb") as f:
             f.write(plp_bytes)
 
         parsed = parse_plp_bytes(plp_bytes)
 
         fresh = new_session()
+        fresh["project_id"] = project_id
         fresh["plp_file_id"] = doc.file_id
         fresh["plp_file_name"] = fname
         fresh["plp_cache_path"] = cache_path

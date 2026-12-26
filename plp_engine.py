@@ -208,15 +208,36 @@ def _read_align(obj: dict) -> str | None:
     return None
 
 
+def _pick_dominant_interval(intervals_dict: dict, value_key: str):
+    best_val = None
+    best_span = -1
+    for iv in intervals_dict.values():
+        if not isinstance(iv, dict) or value_key not in iv:
+            continue
+        val = iv[value_key]
+        if isinstance(val, str) and not val.strip():
+            continue
+        start = iv.get("textsIntervalsStart", 0)
+        end = iv.get("textsIntervalsEnd", 0)
+        try:
+            span = max(0, int(end) - int(start))
+        except Exception:
+            span = 0
+        if best_val is None or span > best_span:
+            best_val = val
+            best_span = span
+    return best_val
+
+
 def _find_font_field(obj: dict) -> tuple[str | None, str | None]:
     if not isinstance(obj, dict):
         return (None, None)
-    # Native PixelLab interval font
+    # Native PixelLab interval font (pick interval with widest text coverage)
     ttf = obj.get("textTextFont")
     if isinstance(ttf, dict):
-        for iv in ttf.values():
-            if isinstance(iv, dict) and isinstance(iv.get("textsIntervalsFont"), str) and iv["textsIntervalsFont"].strip():
-                return ("textTextFont", iv["textsIntervalsFont"].strip())
+        val = _pick_dominant_interval(ttf, "textsIntervalsFont")
+        if isinstance(val, str) and val.strip():
+            return ("textTextFont", val.strip())
     for k in FONT_KEYS:
         if isinstance(obj.get(k), str) and obj[k].strip():
             return (k, obj[k].strip())
@@ -226,12 +247,12 @@ def _find_font_field(obj: dict) -> tuple[str | None, str | None]:
 def _find_color_field(obj: dict):
     if not isinstance(obj, dict):
         return None
-    # Native PixelLab interval color
+    # Native PixelLab interval color (pick interval with widest text coverage)
     ttc = obj.get("textTextColor")
     if isinstance(ttc, dict):
-        for iv in ttc.values():
-            if isinstance(iv, dict) and "textsIntervalsColor" in iv:
-                return iv["textsIntervalsColor"]
+        val = _pick_dominant_interval(ttc, "textsIntervalsColor")
+        if val is not None:
+            return val
     for ck in COLOR_KEYS:
         if ck in obj:
             return obj[ck]
@@ -562,6 +583,9 @@ def _extract_canvas_meta(root) -> dict:
         "bg_color": None,
         "bg_crop": None,
         "bg_type": None,
+        "bg_rotation": 0.0,
+        "bg_photo_forced_dim": True,
+        "bg_gradient": None,
         "is_plab": _is_pixellab_plab(root),
     }
     if not isinstance(root, dict):
@@ -571,6 +595,11 @@ def _extract_canvas_meta(root) -> dict:
     meta["height"] = _read_num(root, ("bgHeight", "canvasHeight", "imageHeight", "projectHeight", "viewHeight", "height"))
     meta["bg_type"] = root.get("bgType")
     meta["bg_crop"] = root.get("bgPhotoCrop") if isinstance(root.get("bgPhotoCrop"), dict) else None
+    meta["bg_rotation"] = float(_read_num(root, ("bgRotation",)) or 0.0)
+    if "bgPhotoForcedDim" in root:
+        meta["bg_photo_forced_dim"] = bool(root.get("bgPhotoForcedDim"))
+    if isinstance(root.get("bgGradientV2"), str):
+        meta["bg_gradient"] = root.get("bgGradientV2")
 
     bg_src = root.get("bgPhotoSrc")
     if isinstance(bg_src, dict) and isinstance(bg_src.get("imgSrcPath"), str) and bg_src["imgSrcPath"].strip():
@@ -1414,6 +1443,7 @@ def _load_pil_font(
     bold: bool = False,
     sample_text: str = "",
     files: dict[str, bytes] | None = None,
+    font_hint: str = "",
 ):
     size = max(12, int(round(size or 36)))
     if custom_bytes:
@@ -1430,14 +1460,26 @@ def _load_pil_font(
         if local_ar is not None:
             return local_ar
 
+    hint_low = (font_hint or "").lower()
+    want_bold = bold or any(k in hint_low for k in ("bold", "black", "heavy", "semibold", "medium", "extrabold"))
+    want_serif = any(k in hint_low for k in ("amiri", "serif", "naskh", "times", "georgia"))
+
     if is_arabic:
-        font_ids = ("almarai_bold", "tajawal_bold", "amiri_bold")
+        if want_serif:
+            font_ids = ("amiri_bold", "almarai_bold", "tajawal_bold") if want_bold else ("amiri_regular", "almarai_regular", "tajawal_regular")
+        elif want_bold:
+            font_ids = ("almarai_bold", "tajawal_bold", "amiri_bold")
+        else:
+            font_ids = ("almarai_regular", "tajawal_regular", "amiri_regular", "almarai_bold")
         if custom_bytes is not None:
             size = max(12, int(round(size * 0.82)))
     elif is_bengali:
-        font_ids = ("hind_siliguri_bold",)
+        font_ids = ("hind_siliguri_bold", "hind_siliguri_regular") if want_bold else ("hind_siliguri_regular", "hind_siliguri_bold")
     else:
-        font_ids = ("poppins_bold", "lato_bold")
+        if want_bold:
+            font_ids = ("lato_bold", "poppins_bold") if "lato" in hint_low or "roboto" in hint_low else ("poppins_bold", "lato_bold")
+        else:
+            font_ids = ("lato_regular", "poppins_regular", "lato_bold")
 
     for fid in font_ids:
         fmeta = get_font_by_id(fid)
@@ -1509,21 +1551,72 @@ def _apply_remove_color(im: Image.Image, target_color_val, tolerance: float) -> 
         return im
 
 
+def _safe_alpha_composite(canvas: Image.Image, overlay: Image.Image, x: int, y: int) -> None:
+    """Alpha-composite overlay onto canvas safely even when x/y are negative or extend past edges."""
+    cw, ch = canvas.size
+    ow, oh = overlay.size
+    src_x0 = max(0, -x)
+    src_y0 = max(0, -y)
+    dst_x0 = max(0, x)
+    dst_y0 = max(0, y)
+    copy_w = min(ow - src_x0, cw - dst_x0)
+    copy_h = min(oh - src_y0, ch - dst_y0)
+    if copy_w <= 0 or copy_h <= 0:
+        return
+    if src_x0 == 0 and src_y0 == 0 and copy_w == ow and copy_h == oh:
+        canvas.alpha_composite(overlay, (dst_x0, dst_y0))
+    else:
+        cropped = overlay.crop((src_x0, src_y0, src_x0 + copy_w, src_y0 + copy_h))
+        canvas.alpha_composite(cropped, (dst_x0, dst_y0))
+
+
 def _select_background_canvas(parsed: dict) -> tuple[Image.Image, str | None, float, float]:
     files = parsed["files"]
     canvas_meta = parsed.get("canvas_meta") or {}
+    is_plab = bool(canvas_meta.get("is_plab"))
+    bg_type = canvas_meta.get("bg_type")
     bg_entry = _match_zip_entry(canvas_meta.get("bg_image") or "", files)
+    meta_w = float(canvas_meta.get("width") or 0)
+    meta_h = float(canvas_meta.get("height") or 0)
 
     canvas = None
     chosen_entry = None
 
-    if bg_entry and detect_image_mime(files[bg_entry], bg_entry):
+    # For native PixelLab data.plab, respect bgType strictly:
+    # bgType 4 = Gallery photo background; 0 = Solid color; 1 = Gradient; 2 = Transparent
+    use_bg_photo = bool(bg_entry and detect_image_mime(files[bg_entry], bg_entry))
+    if is_plab and bg_type is not None and bg_type in (0, 1, 2):
+        use_bg_photo = False
+
+    if use_bg_photo:
         try:
             canvas = Image.open(io.BytesIO(files[bg_entry])).convert("RGBA")
             canvas = _apply_plab_crop(canvas, canvas_meta.get("bg_crop"))
+            bg_rot = float(canvas_meta.get("bg_rotation") or 0.0)
+            if abs(bg_rot) > 0.1:
+                canvas = canvas.rotate(-bg_rot, resample=Image.Resampling.BICUBIC, expand=True)
+            # If canvas has explicit bgWidth x bgHeight with a different aspect ratio, fit cleanly
+            if meta_w >= 100 and meta_h >= 100:
+                img_aspect = canvas.width / max(1.0, float(canvas.height))
+                meta_aspect = meta_w / max(1.0, meta_h)
+                if (not canvas_meta.get("bg_photo_forced_dim", True)) or abs(img_aspect - meta_aspect) / max(0.01, meta_aspect) > 0.04:
+                    target_w = max(100, min(MAX_RENDER_DIM, int(round(meta_w))))
+                    target_h = max(100, min(MAX_RENDER_DIM, int(round(meta_h))))
+                    canvas = ImageOps.fit(canvas, (target_w, target_h), method=Image.Resampling.LANCZOS)
             chosen_entry = bg_entry
         except Exception:
             canvas = None
+
+    # Native data.plab with solid/gradient/transparent background: build exact bgWidth x bgHeight canvas
+    # (NEVER hijack a foreground shape* image as the background canvas!)
+    if canvas is None and is_plab and meta_w >= 50 and meta_h >= 50:
+        cw = max(100, min(MAX_RENDER_DIM, int(round(meta_w))))
+        ch = max(100, min(MAX_RENDER_DIM, int(round(meta_h))))
+        if bg_type == 2:
+            canvas = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+        else:
+            bg_rgba = _android_int_to_rgba(canvas_meta.get("bg_color"), default=(255, 255, 255, 255))
+            canvas = Image.new("RGBA", (cw, ch), bg_rgba)
 
     if canvas is None:
         best_area = 0
@@ -1540,9 +1633,9 @@ def _select_background_canvas(parsed: dict) -> tuple[Image.Image, str | None, fl
             except Exception:
                 continue
 
-    if canvas is None and canvas_meta.get("width") and canvas_meta.get("height"):
-        cw = max(100, int(round(canvas_meta["width"])))
-        ch = max(100, int(round(canvas_meta["height"])))
+    if canvas is None and meta_w >= 50 and meta_h >= 50:
+        cw = max(100, min(MAX_RENDER_DIM, int(round(meta_w))))
+        ch = max(100, min(MAX_RENDER_DIM, int(round(meta_h))))
         bg_rgba = _android_int_to_rgba(canvas_meta.get("bg_color"), default=(255, 255, 255, 255))
         canvas = Image.new("RGBA", (cw, ch), bg_rgba)
 
@@ -1557,8 +1650,8 @@ def _select_background_canvas(parsed: dict) -> tuple[Image.Image, str | None, fl
     if canvas is None:
         canvas = Image.new("RGBA", (1920, 1080), (255, 255, 255, 255))
 
-    ref_w = float(canvas_meta.get("width") or canvas.width)
-    ref_h = float(canvas_meta.get("height") or canvas.height)
+    ref_w = float(meta_w or canvas.width)
+    ref_h = float(meta_h or canvas.height)
     return canvas, chosen_entry, ref_w, ref_h
 
 
@@ -1583,7 +1676,7 @@ def _shape_text_line(line: str, is_arabic: bool) -> str:
     return line
 
 
-def _draw_plab_shape(canvas: Image.Image, obj: dict, files: dict[str, bytes]):
+def _draw_plab_shape(canvas: Image.Image, obj: dict, files: dict[str, bytes], fallback_cw: float = 0.0, fallback_ch: float = 0.0):
     """Render a native PixelLab shape/image layer onto the canvas in exact coordinates."""
     if bool(obj.get("objectHidden", False)):
         return
@@ -1606,8 +1699,10 @@ def _draw_plab_shape(canvas: Image.Image, obj: dict, files: dict[str, bytes]):
         if isinstance(ct, list) and len(ct) >= 2:
             fg = _apply_remove_color(fg, ct[0], float(ct[1]))
 
-    cw = float(_read_num(obj, ("shapeOldContainerWidth",)) or canvas.width)
-    ch = float(_read_num(obj, ("shapeOldContainerHeight",)) or canvas.height)
+    raw_cw = _read_num(obj, ("shapeOldContainerWidth",))
+    raw_ch = _read_num(obj, ("shapeOldContainerHeight",))
+    cw = float(raw_cw if (raw_cw and raw_cw > 0) else (fallback_cw if fallback_cw > 0 else canvas.width))
+    ch = float(raw_ch if (raw_ch and raw_ch > 0) else (fallback_ch if fallback_ch > 0 else canvas.height))
     sx = canvas.width / max(1.0, cw)
     sy = canvas.height / max(1.0, ch)
 
@@ -1629,7 +1724,7 @@ def _draw_plab_shape(canvas: Image.Image, obj: dict, files: dict[str, bytes]):
 
     x = float(_read_num(obj, ("shapeX",)) or 0.0) * sx
     y = float(_read_num(obj, ("shapeY",)) or 0.0) * sy
-    canvas.alpha_composite(fg, (int(round(x)), int(round(y))))
+    _safe_alpha_composite(canvas, fg, int(round(x)), int(round(y)))
 
 
 def _draw_text_layer(
@@ -1677,15 +1772,36 @@ def _draw_text_layer(
     shaped_lines = [_shape_text_line(ln, is_ar) for ln in lines]
     sample_for_font = shaped_lines[0] if shaped_lines else txt
 
-    font = _load_pil_font(is_ar, is_bn, font_px, custom_font_bytes, bold=bool(layer.get("bold")), sample_text=sample_for_font, files=files)
+    font_hint = layer.get("font_val") or ""
+    font = _load_pil_font(is_ar, is_bn, font_px, custom_font_bytes, bold=bool(layer.get("bold")), sample_text=sample_for_font, files=files, font_hint=font_hint)
 
     tmp_draw = ImageDraw.Draw(canvas)
 
-    # Smart auto-fit only when text was edited and grew much wider than original
-    target_max_w = None
+    # Word-wrap when native PixelLab textMaxWidth > 0, and auto-fit if edited text overflows
+    explicit_max_w = None
     if layer.get("width") and layer["width"] > 0:
-        target_max_w = _map_coord(layer["width"], ref_w, out_w, eff_mode) * max(0.5, float(layer.get("scale_x", 1.0) or 1.0))
-    elif orig_layer and orig_layer.get("orig_text") and orig_layer["orig_text"].strip() != layer["text"].strip():
+        explicit_max_w = _map_coord(layer["width"], ref_w, out_w, eff_mode) * max(0.5, float(layer.get("scale_x", 1.0) or 1.0))
+
+    if is_plab and explicit_max_w and explicit_max_w > 40:
+        wrapped_raw = []
+        for raw_ln in lines:
+            words = raw_ln.split(" ")
+            cur = ""
+            for w in words:
+                cand = f"{cur} {w}".strip() if cur else w
+                if cur and tmp_draw.textlength(_shape_text_line(cand, is_ar), font=font) > explicit_max_w * 1.02:
+                    wrapped_raw.append(cur)
+                    cur = w
+                else:
+                    cur = cand
+            if cur or not words:
+                wrapped_raw.append(cur)
+        if wrapped_raw:
+            lines = wrapped_raw
+            shaped_lines = [_shape_text_line(ln, is_ar) for ln in lines]
+
+    target_max_w = explicit_max_w
+    if not target_max_w and orig_layer and orig_layer.get("orig_text") and orig_layer["orig_text"].strip() != layer["text"].strip():
         orig_lines = orig_layer["orig_text"].splitlines() or [orig_layer["orig_text"]]
         orig_w = max(tmp_draw.textlength(_shape_text_line(ol, is_ar), font=font) for ol in orig_lines)
         if orig_w > 40:
@@ -1696,7 +1812,7 @@ def _draw_text_layer(
         if cur_max_w > target_max_w:
             ratio = max(0.62, target_max_w / cur_max_w)
             font_px = max(12, int(round(font_px * ratio)))
-            font = _load_pil_font(is_ar, is_bn, font_px, custom_font_bytes, bold=bool(layer.get("bold")), sample_text=sample_for_font, files=files)
+            font = _load_pil_font(is_ar, is_bn, font_px, custom_font_bytes, bold=bool(layer.get("bold")), sample_text=sample_for_font, files=files, font_hint=font_hint)
 
     if layer.get("x") is not None:
         x = _map_coord(layer["x"], ref_w, out_w, eff_mode)
@@ -1708,8 +1824,8 @@ def _draw_text_layer(
     else:
         y = out_h * 0.05 + layer["id"] * (font_px * 1.45)
 
-    x = max(0.0, min(float(out_w - 2), x))
-    y = max(0.0, min(float(out_h - 2), y))
+    x = max(-float(out_w) * 0.5, min(float(out_w - 2), x))
+    y = max(-float(out_h) * 0.5, min(float(out_h - 2), y))
 
     # In PixelLab data.plab, shapeX/shapeY is ALWAYS the top-left corner of the text box
     align = layer.get("align") or "left"
@@ -1823,7 +1939,7 @@ def _draw_text_layer(
         paste_x = int(round(x - pad))
     paste_y = int(round(y - pad))
 
-    canvas.alpha_composite(layer_img, (paste_x, paste_y))
+    _safe_alpha_composite(canvas, layer_img, paste_x, paste_y)
 
 
 def render_plp_to_png_info(
@@ -1866,6 +1982,12 @@ def render_plp_to_png_info(
         order = preset_json.get("objectsIds") if isinstance(preset_json.get("objectsIds"), list) else list(bundle.keys())
         layer_by_key = {l["obj_key"]: l for l in parsed["layers"] if l.get("obj_key")}
 
+        # Compute median valid viewport container size across objects so layers with missing/0 container dims never crunch to top-left
+        cws = sorted(float(v) for o in bundle.values() if isinstance(o, dict) for v in [_read_num(o, ("shapeOldContainerWidth",))] if v and v > 0)
+        chs = sorted(float(v) for o in bundle.values() if isinstance(o, dict) for v in [_read_num(o, ("shapeOldContainerHeight",))] if v and v > 0)
+        fallback_cw = cws[len(cws) // 2] if cws else ref_w
+        fallback_ch = chs[len(chs) // 2] if chs else ref_h
+
         rendered_keys = set()
         for key in list(order) + [k for k in bundle.keys() if k not in order]:
             if key in rendered_keys or key not in bundle:
@@ -1883,12 +2005,12 @@ def render_plp_to_png_info(
                     orig_layer=orig_layer,
                     files=files,
                     font_replacements=font_replacements,
-                    default_ref_w=ref_w,
-                    default_ref_h=ref_h,
+                    default_ref_w=fallback_cw,
+                    default_ref_h=fallback_ch,
                     coord_mode="px",
                 )
             elif "shapeImageSrc" in obj:
-                _draw_plab_shape(canvas, obj, files)
+                _draw_plab_shape(canvas, obj, files, fallback_cw=fallback_cw, fallback_ch=fallback_ch)
     else:
         _, _, coord_mode = _estimate_coord_space(parsed["layers"], canvas_meta)
         for layer in parsed["layers"]:
